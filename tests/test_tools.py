@@ -163,6 +163,51 @@ def test_write_rejects_directory_target_even_with_overwrite(
         assert res.error is not None
 
 
+def test_encoding_failure_preserves_files(
+    tools: WorkspaceTools, workspace: Path
+) -> None:
+    existing = workspace / "a.txt"
+    existing.write_bytes(b"original\r\n")
+    invalid = "\ud800"
+    assert not tools.write("new.txt", invalid).ok
+    assert not (workspace / "new.txt").exists()
+    assert not tools.write("a.txt", invalid, overwrite=True).ok
+    assert existing.read_bytes() == b"original\r\n"
+    assert not tools.edit("a.txt", "original", invalid).ok
+    assert existing.read_bytes() == b"original\r\n"
+
+
+def test_metadata_permission_errors(
+    tools: WorkspaceTools, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = workspace / "a.txt"
+    target.write_bytes(b"original")
+
+    def denied(self: Path) -> bool:
+        raise PermissionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", denied)
+        assert not tools.read("a.txt").ok
+        assert not tools.edit("a.txt", "original", "changed").ok
+        patch.setattr(Path, "is_symlink", denied)
+        assert not tools.write("new.txt", "data").ok
+        patch.setattr(Path, "is_dir", denied)
+        assert not tools.write("a.txt", "changed", overwrite=True).ok
+    assert target.read_bytes() == b"original"
+    assert not (workspace / "new.txt").exists()
+
+
+def test_reject_parent_components(tools: WorkspaceTools, workspace: Path) -> None:
+    target = workspace / "file"
+    target.write_bytes(b"original")
+    assert not tools.write("missing/../new.txt", "data").ok
+    assert not (workspace / "new.txt").exists()
+    assert not tools.read("file/../file").ok
+    assert not tools.edit("file/../file", "original", "changed").ok
+    assert target.read_bytes() == b"original"
+
+
 def test_edit_deletion_and_line_ending_preservation(
     tools: WorkspaceTools, workspace: Path
 ) -> None:

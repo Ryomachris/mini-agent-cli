@@ -74,7 +74,10 @@ class WorkspaceTools:
         if not raw or not raw.strip() or "\x00" in raw:
             return "Path must be a non-empty valid path."
 
-        candidate = self._workspace_root / Path(raw)
+        requested = Path(raw)
+        if ".." in requested.parts:
+            return "Parent directory traversal is not allowed."
+        candidate = self._workspace_root / requested
         try:
             resolved = candidate.resolve(strict=False)
         except (OSError, RuntimeError):
@@ -100,12 +103,13 @@ class WorkspaceTools:
             return ReadResult(ok=False, path=raw_path, error=target)
         _, resolved = target
 
-        if not resolved.exists():
-            return ReadResult(ok=False, path=raw_path, error="File not found.")
-        if resolved.is_dir():
-            return ReadResult(ok=False, path=raw_path, error="Cannot read a directory.")
-
         try:
+            if not resolved.exists():
+                return ReadResult(ok=False, path=raw_path, error="File not found.")
+            if resolved.is_dir():
+                return ReadResult(
+                    ok=False, path=raw_path, error="Cannot read a directory."
+                )
             with resolved.open("r", encoding="utf-8", newline="") as handle:
                 content = handle.read()
         except FileNotFoundError:
@@ -136,33 +140,35 @@ class WorkspaceTools:
             return WriteResult(ok=False, path=raw_path, error=target)
         candidate, resolved = target
 
-        if resolved == self._workspace_root or resolved.is_dir():
-            return WriteResult(
-                ok=False, path=raw_path, error="Cannot write to a directory."
-            )
-
         try:
+            if resolved == self._workspace_root or resolved.is_dir():
+                return WriteResult(
+                    ok=False, path=raw_path, error="Cannot write to a directory."
+                )
             candidate_parent = candidate.parent.resolve(strict=False)
-        except (OSError, RuntimeError):
+            if not candidate_parent.is_dir() or not resolved.parent.is_dir():
+                return WriteResult(
+                    ok=False, path=raw_path, error="Parent directory does not exist."
+                )
+
+            if not overwrite and (candidate.is_symlink() or resolved.exists()):
+                return WriteResult(
+                    ok=False,
+                    path=raw_path,
+                    error="File already exists and overwrite is False.",
+                )
+
+            data = content.encode("utf-8")
+            with resolved.open("wb" if overwrite else "xb") as handle:
+                handle.write(data)
+        except UnicodeEncodeError:
+            return WriteResult(
+                ok=False, path=raw_path, error="Content is not valid UTF-8 text."
+            )
+        except RuntimeError:
             return WriteResult(
                 ok=False, path=raw_path, error="Parent directory could not be resolved."
             )
-        if not candidate_parent.is_dir() or not resolved.parent.is_dir():
-            return WriteResult(
-                ok=False, path=raw_path, error="Parent directory does not exist."
-            )
-
-        if not overwrite and (candidate.is_symlink() or resolved.exists()):
-            return WriteResult(
-                ok=False,
-                path=raw_path,
-                error="File already exists and overwrite is False.",
-            )
-
-        mode = "w" if overwrite else "x"
-        try:
-            with resolved.open(mode, encoding="utf-8", newline="") as handle:
-                handle.write(content)
         except FileExistsError:
             return WriteResult(
                 ok=False,
@@ -189,7 +195,7 @@ class WorkspaceTools:
         return WriteResult(
             ok=True,
             path=raw_path,
-            bytes_written=len(content.encode("utf-8")),
+            bytes_written=len(data),
         )
 
     def edit(self, path: Path | str, old_text: str, new_text: str) -> EditResult:
@@ -204,12 +210,13 @@ class WorkspaceTools:
             return EditResult(ok=False, path=raw_path, error=target)
         _, resolved = target
 
-        if not resolved.exists():
-            return EditResult(ok=False, path=raw_path, error="File not found.")
-        if resolved.is_dir():
-            return EditResult(ok=False, path=raw_path, error="Cannot edit a directory.")
-
         try:
+            if not resolved.exists():
+                return EditResult(ok=False, path=raw_path, error="File not found.")
+            if resolved.is_dir():
+                return EditResult(
+                    ok=False, path=raw_path, error="Cannot edit a directory."
+                )
             with resolved.open("r", encoding="utf-8", newline="") as handle:
                 content = handle.read()
         except FileNotFoundError:
@@ -239,8 +246,11 @@ class WorkspaceTools:
 
         updated = content[:first] + new_text + content[first + len(old_text) :]
         try:
-            with resolved.open("w", encoding="utf-8", newline="") as handle:
-                handle.write(updated)
+            resolved.write_bytes(updated.encode("utf-8"))
+        except UnicodeEncodeError:
+            return EditResult(
+                ok=False, path=raw_path, error="Replacement is not valid UTF-8 text."
+            )
         except PermissionError:
             return EditResult(ok=False, path=raw_path, error="Permission denied.")
         except OSError as exc:
