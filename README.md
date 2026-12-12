@@ -3,8 +3,9 @@
 A lightweight Python coding agent CLI built from scratch.
 
 This project explores how coding agents work without an agent framework.
-The CLI currently displays a status message and help. It does not call a model
-or execute tools. No API key is required.
+Run `mini-agent` for status or `mini-agent --help` for help without an API key.
+Use `mini-agent chat` for interactive text conversations. The CLI does not
+execute tools.
 
 ## Getting started
 
@@ -18,22 +19,50 @@ uv run mini-agent --help
 uv run mini-agent
 ```
 
+## Interactive chat
+
+Set the [model configuration](#model-configuration) before starting a chat.
+Sending a message makes a live request and may incur charges.
+
+```sh
+uv run mini-agent chat
+uv run mini-agent chat --system "Explain Python concepts with short examples."
+```
+
+Enter one message per line. Each request includes the optional system message
+and all successful turns in the current session. Failed turns are discarded.
+History lives in memory and is lost when you exit.
+
+| Command | Action |
+| --- | --- |
+| `/help` | Show available commands |
+| `/clear` | Clear conversation history, keeping the system message |
+| `/exit` | End the session |
+
+Blank lines are ignored. Lines starting with `/` after trimming whitespace are
+handled locally, including unknown commands. To ask about an absolute path,
+put a few words before it. Ctrl+C or end of input also ends the session.
+
 ## Project structure
 
 - `src/mini_agent_cli/cli.py` defines the Typer application.
+- `src/mini_agent_cli/repl.py` reads input and handles local commands.
+- `src/mini_agent_cli/rendering.py` displays replies as plain text and escapes
+  terminal controls.
+- `src/mini_agent_cli/conversation.py` manages in-memory message history.
 - `src/mini_agent_cli/config.py` loads and validates model settings on demand.
 - `src/mini_agent_cli/llm.py` defines messages, responses, provider errors and
   the `LLMProvider` protocol.
 - `src/mini_agent_cli/openai_provider.py` implements synchronous text generation
   with the OpenAI Responses API.
-- `tests/test_cli.py` checks startup and help output.
+- `tests/` covers the CLI, conversations, rendering, settings and provider offline.
 - `pyproject.toml` defines the command, dependencies and development tools.
 - `uv.lock` records the resolved dependencies for local development and CI.
 
 ## Model configuration
 
-Only Python code that calls `Config.from_env()` needs these environment
-variables. The CLI and offline tests work without them.
+Only starting a chat loads these settings in the CLI. Status, help (including
+`mini-agent chat --help`) and offline tests work without them.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
