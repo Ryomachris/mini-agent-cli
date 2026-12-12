@@ -55,7 +55,10 @@ put a few words before it. Ctrl+C or end of input also ends the session.
   the `LLMProvider` protocol.
 - `src/mini_agent_cli/openai_provider.py` implements synchronous text generation
   with the OpenAI Responses API.
-- `tests/` covers the CLI, conversations, rendering, settings and provider offline.
+- `src/mini_agent_cli/tools.py` implements synchronous workspace-scoped
+  `read`, `write`, `edit` and `execute` tools.
+- `tests/` covers the CLI, conversations, rendering, settings, provider and
+  basic tools offline.
 - `pyproject.toml` defines the command, dependencies and development tools.
 - `uv.lock` records the resolved dependencies for local development and CI.
 
@@ -91,6 +94,36 @@ def ask(provider: LLMProvider, prompt: str) -> str:
 provider = OpenAIProvider(Config.from_env())
 print(ask(provider, "Explain Python generators in one sentence."))
 ```
+
+## Basic tools
+
+`WorkspaceTools` provides synchronous file and command operations directly from
+Python without an API key or CLI integration.
+
+```python
+import sys
+from pathlib import Path
+
+from mini_agent_cli.tools import WorkspaceTools
+
+tools = WorkspaceTools(Path("."))
+tools.write("hello.txt", "hello world\n")
+print(tools.read("hello.txt").content)
+tools.edit("hello.txt", "world", "agent")
+result = tools.execute([sys.executable, "-c", "print('ok')"], timeout=5)
+print(result.exit_code, result.stdout.strip())
+```
+
+Limitations:
+
+- Tools are synchronous and callable from Python only; the CLI and model
+  provider do not invoke them yet.
+- `read`, `write` and `edit` work with UTF-8 text files inside the configured
+  workspace root and reject path traversal and symlink escapes.
+- `execute` runs commands from the workspace root with `shell=False` and no
+  process sandboxing. It is intended for trusted callers only: commands can
+  access resources outside the workspace, and model-generated commands must not
+  be executed.
 
 ## Development
 
