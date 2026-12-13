@@ -57,6 +57,8 @@ put a few words before it. Ctrl+C or end of input also ends the session.
   with the OpenAI Responses API.
 - `src/mini_agent_cli/tools.py` implements synchronous workspace-scoped
   `read`, `write`, `edit` and `execute` tools.
+- `src/mini_agent_cli/tool_registry.py` lists tool definitions and validates
+  arguments before dispatching calls to an existing `WorkspaceTools` instance.
 - `tests/` covers the CLI, conversations, rendering, settings, provider and
   basic tools offline.
 - `pyproject.toml` defines the command, dependencies and development tools.
@@ -124,6 +126,40 @@ Limitations:
   process sandboxing. It is intended for trusted callers only: commands can
   access resources outside the workspace, and model-generated commands must not
   be executed.
+
+## Tool registry
+
+Trusted Python callers can discover the four tools and invoke them by name.
+From the repository root, this example lists the definitions and reads this file.
+
+```python
+import json
+from pathlib import Path
+
+from mini_agent_cli.tool_registry import ToolRegistry
+from mini_agent_cli.tools import ReadResult, WorkspaceTools
+
+registry = ToolRegistry(WorkspaceTools(Path(".")))
+print(json.dumps(registry.list_tools(), indent=2))
+
+result = registry.invoke("read", {"path": "README.md"})
+if isinstance(result, ReadResult):
+    print(result.content if result.ok else result.error)
+```
+
+Each definition contains a name, a description and a JSON Schema for its
+`parameters` (Draft 2020-12). Listing definitions performs no file or command
+operations. Pass a Python dictionary to `invoke`, using a list for `argv`.
+Omitting `overwrite` preserves existing files. The default timeout is 30 seconds.
+
+Unknown tools and invalid arguments raise `ValueError` before execution.
+Valid calls return the original tool result, including failures such as a missing
+file. For `execute`, a completed process has `ok=True` even when its exit code
+is nonzero. A launch failure has `ok=False` and `exit_code=None`.
+
+**Trusted callers only.** Validation does not authorize commands or confine
+subprocesses to the workspace. Never pass model output directly to the registry.
+The CLI and chat provider do not invoke tools.
 
 ## Development
 
