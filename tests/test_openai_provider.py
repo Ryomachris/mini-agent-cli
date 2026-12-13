@@ -1,6 +1,8 @@
 import json
 import traceback
 from collections.abc import Iterator, Sequence
+from copy import deepcopy
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import httpx2
@@ -16,8 +18,12 @@ from mini_agent_cli.llm import (
     LLMResponse,
     LLMTimeoutError,
     Message,
+    ToolCall,
 )
 from mini_agent_cli.openai_provider import OpenAIProvider
+from mini_agent_cli.tool_registry import ToolRegistry
+from mini_agent_cli.tool_types import ToolDefinition
+from mini_agent_cli.tools import WorkspaceTools
 
 CONFIG = Config("test-placeholder", "test-model")
 MESSAGES = [
@@ -147,8 +153,249 @@ def test_safe_errors(
 
 def test_replace_provider() -> None:
     class FakeProvider:
-        def generate(self, messages: Sequence[Message]) -> LLMResponse:
+        def generate(
+            self,
+            messages: Sequence[Message],
+            *,
+            tools: Sequence[ToolDefinition] | None = None,
+        ) -> LLMResponse:
             return LLMResponse("Fake response")
 
     provider: LLMProvider = FakeProvider()
     assert provider.generate(MESSAGES).text == "Fake response"
+
+
+@pytest.fixture
+def definitions() -> list[ToolDefinition]:
+    return ToolRegistry(Mock(spec=WorkspaceTools)).list_tools()
+
+
+def function_call(
+    name: str = "read", arguments: str = '{"path":"README.md"}', call_id: str = "call_1"
+) -> dict[str, object]:
+    return {
+        "type": "function_call",
+        "id": f"fc_{call_id}",
+        "call_id": call_id,
+        "name": name,
+        "arguments": arguments,
+    }
+
+
+def completed(*items: dict[str, object]) -> httpx2.Response:
+    return httpx2.Response(200, json={"status": "completed", "output": items})
+
+
+@pytest.mark.parametrize("tools", [None, []])
+def test_omit_empty_tools(
+    provider: LLMProvider, transport: Mock, tools: list[ToolDefinition] | None
+) -> None:
+    transport.return_value = text_response("completed", "Hello")
+    assert provider.generate(MESSAGES, tools=tools) == LLMResponse("Hello")
+    assert "tools" not in json.loads(transport.call_args.args[0].content)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+def test_advertised_tools(
+    provider: LLMProvider,
+    transport: Mock,
+    definitions: list[ToolDefinition],
+    read_only: bool,
+) -> None:
+    offered = definitions[:1] if read_only else definitions
+    original = deepcopy(offered)
+    transport.return_value = text_response("completed", "Hello")
+    assert provider.generate(MESSAGES, tools=offered) == LLMResponse("Hello")
+    assert offered == original
+    assert definitions == ToolRegistry(Mock(spec=WorkspaceTools)).list_tools()
+    expected = deepcopy(original)
+    if not read_only:
+        del expected[1]["parameters"]["properties"]["overwrite"]["default"]
+        execute = expected[3]["parameters"]["properties"]
+        del execute["timeout"]["default"]
+        execute["argv"] = {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "description": "The first item must be a nonblank program name.",
+        }
+    assert json.loads(transport.call_args.args[0].content)["tools"] == [
+        {"type": "function", **definition, "strict": False} for definition in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("read", {"path": "README.md"}),
+        ("execute", {"argv": ["python", "--version"]}),
+        ("write", {"path": "notes.txt", "content": "Hello"}),
+    ],
+)
+def test_request_only(
+    provider: LLMProvider,
+    transport: Mock,
+    tmp_path: Path,
+    name: str,
+    arguments: dict[str, object],
+) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    offered = [tool for tool in registry.list_tools() if tool["name"] == name]
+    transport.return_value = completed(function_call(name, json.dumps(arguments)))
+    with (
+        patch.object(ToolRegistry, "invoke") as invoke,
+        patch.object(WorkspaceTools, "execute") as execute,
+        patch.object(Path, "open") as open_file,
+        patch("subprocess.run") as run,
+    ):
+        result = provider.generate(MESSAGES, tools=offered)
+    assert result == LLMResponse("", (ToolCall("call_1", name, arguments),))
+    invoke.assert_not_called()
+    execute.assert_not_called()
+    open_file.assert_not_called()
+    run.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize("text", ["", "  Checking files.\n"])
+def test_ordered_calls(
+    provider: LLMProvider, transport: Mock, definitions: list[ToolDefinition], text: str
+) -> None:
+    transport.return_value = completed(
+        function_call(),
+        {"type": "reasoning", "summary": []},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        },
+        function_call("read", '{"path":"pyproject.toml"}', "call_2"),
+        function_call("execute", '{"argv":["example",""],"timeout":5}', "call_3"),
+    )
+    assert provider.generate(MESSAGES, tools=definitions) == LLMResponse(
+        text,
+        (
+            ToolCall("call_1", "read", {"path": "README.md"}),
+            ToolCall("call_2", "read", {"path": "pyproject.toml"}),
+            ToolCall("call_3", "execute", {"argv": ["example", ""], "timeout": 5}),
+        ),
+    )
+    transport.assert_called_once()
+
+
+def test_tool_specific_validation_is_deferred(
+    provider: LLMProvider, transport: Mock, definitions: list[ToolDefinition]
+) -> None:
+    arguments: dict[str, object] = {"unexpected": {"values": [None, True]}}
+    transport.return_value = completed(function_call(arguments=json.dumps(arguments)))
+    assert provider.generate(MESSAGES, tools=definitions).tool_calls == (
+        ToolCall("call_1", "read", arguments),
+    )
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_unadvertised_call(
+    provider: LLMProvider,
+    transport: Mock,
+    definitions: list[ToolDefinition],
+    count: int,
+) -> None:
+    transport.return_value = completed(function_call("execute", "{}"))
+    with pytest.raises(LLMAPIError, match="unadvertised"):
+        provider.generate(MESSAGES, tools=definitions[:count] or None)
+
+
+def test_call_id_can_recur_in_separate_responses(
+    provider: LLMProvider, transport: Mock, definitions: list[ToolDefinition]
+) -> None:
+    transport.side_effect = [
+        completed({**function_call(), "status": "completed"}),
+        completed(function_call()),
+    ]
+    expected = (ToolCall("call_1", "read", {"path": "README.md"}),)
+    for _ in range(2):
+        assert provider.generate(MESSAGES, tools=definitions).tool_calls == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("read", '{"path":"pyproject.toml"}'),
+        ("execute", '{"argv":["example"]}'),
+    ],
+)
+def test_reject_duplicate_call_id(
+    provider: LLMProvider,
+    transport: Mock,
+    definitions: list[ToolDefinition],
+    name: str,
+    arguments: str,
+) -> None:
+    second = function_call(name, arguments, "call_2")
+    second["call_id"] = "call_1"
+    transport.return_value = completed(function_call(), second)
+    with pytest.raises(LLMAPIError, match="Duplicate tool call ID"):
+        provider.generate(MESSAGES, tools=definitions)
+    transport.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "reason"),
+    [
+        ("status", "incomplete", "did not complete"),
+        ("status", "in_progress", "did not complete"),
+        ("call_id", None, "call_id"),
+        ("call_id", "", "call_id"),
+        ("call_id", "  ", "call_id"),
+        ("call_id", 42, "call_id"),
+        ("name", None, "name"),
+        ("name", " ", "name"),
+        ("name", [], "name"),
+        ("arguments", None, "JSON string"),
+        ("arguments", {}, "JSON string"),
+        ("arguments", "private-payload", "invalid JSON"),
+        ("arguments", "", "invalid JSON"),
+        ("arguments", '{"x": NaN}', "invalid JSON"),
+        ("arguments", '{"x": Infinity}', "invalid JSON"),
+        ("arguments", "[]", "JSON object"),
+        ("arguments", "null", "JSON object"),
+        ("arguments", "true", "JSON object"),
+        ("arguments", "123", "JSON object"),
+        ("arguments", '"text"', "JSON object"),
+    ],
+)
+def test_reject_entire_malformed_response(
+    provider: LLMProvider,
+    transport: Mock,
+    definitions: list[ToolDefinition],
+    field: str,
+    value: object,
+    reason: str,
+) -> None:
+    bad = function_call(call_id="call_2")
+    if value is None:
+        del bad[field]
+    else:
+        bad[field] = value
+    transport.return_value = completed(
+        function_call(),
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "Hello"}],
+        },
+        bad,
+    )
+    with pytest.raises(LLMAPIError, match=reason) as caught:
+        provider.generate(MESSAGES, tools=definitions)
+    assert "private-payload" not in "".join(traceback.format_exception(caught.value))
+    transport.assert_called_once()
+
+
+def test_no_text_or_calls(
+    provider: LLMProvider, transport: Mock, definitions: list[ToolDefinition]
+) -> None:
+    transport.return_value = completed()
+    with pytest.raises(LLMAPIError, match="usable text"):
+        provider.generate(MESSAGES, tools=definitions)

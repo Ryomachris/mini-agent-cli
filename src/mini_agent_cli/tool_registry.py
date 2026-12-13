@@ -2,8 +2,8 @@
 
 import math
 from copy import deepcopy
-from typing import Literal, TypedDict
 
+from mini_agent_cli.tool_types import ToolDefinition as ToolDefinition
 from mini_agent_cli.tools import (
     EditResult,
     ExecuteResult,
@@ -13,19 +13,6 @@ from mini_agent_cli.tools import (
 )
 
 type ToolResult = ReadResult | WriteResult | EditResult | ExecuteResult
-
-
-class _Parameters(TypedDict):
-    type: Literal["object"]
-    properties: dict[str, dict[str, object]]
-    required: list[str]
-    additionalProperties: Literal[False]
-
-
-class ToolDefinition(TypedDict):
-    name: str
-    description: str
-    parameters: _Parameters
 
 
 _TOOL_DEFINITIONS: list[ToolDefinition] = [

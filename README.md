@@ -53,8 +53,10 @@ put a few words before it. Ctrl+C or end of input also ends the session.
 - `src/mini_agent_cli/config.py` loads and validates model settings on demand.
 - `src/mini_agent_cli/llm.py` defines messages, responses, provider errors and
   the `LLMProvider` protocol.
-- `src/mini_agent_cli/openai_provider.py` implements synchronous text generation
-  with the OpenAI Responses API.
+- `src/mini_agent_cli/openai_provider.py` uses the OpenAI Responses API to
+  return text and structured tool requests.
+- `src/mini_agent_cli/tool_types.py` defines the tool schema types shared by
+  the registry and the provider interface.
 - `src/mini_agent_cli/tools.py` implements synchronous workspace-scoped
   `read`, `write`, `edit` and `execute` tools.
 - `src/mini_agent_cli/tool_registry.py` lists tool definitions and validates
@@ -160,6 +162,59 @@ is nonzero. A launch failure has `ok=False` and `exit_code=None`.
 **Trusted callers only.** Validation does not authorize commands or confine
 subprocesses to the workspace. Never pass model output directly to the registry.
 The CLI and chat provider do not invoke tools.
+
+## Inspecting model tool requests
+
+Python callers choose which definitions to offer on each request. By default
+the provider offers no tools. Interactive chat stays text-only.
+
+This example makes one live model request and may incur charges. It offers
+only `read` and inspects any requests without opening the requested file.
+
+```python
+from pathlib import Path
+
+from mini_agent_cli.config import Config
+from mini_agent_cli.llm import Message
+from mini_agent_cli.openai_provider import OpenAIProvider
+from mini_agent_cli.tool_registry import ToolRegistry
+from mini_agent_cli.tools import WorkspaceTools
+
+registry = ToolRegistry(WorkspaceTools(Path(".")))
+provider = OpenAIProvider(Config.from_env())
+read_tools = [tool for tool in registry.list_tools() if tool["name"] == "read"]
+
+response = provider.generate(
+    [Message("user", "Read README.md and summarize it.")],
+    tools=read_tools,
+)
+print(repr(response.text))
+for call in response.tool_calls:
+    print(repr(call.call_id), repr(call.name), repr(call.arguments))
+```
+
+The model can return text, one or more tool requests, or both. The provider
+preserves call order and each `call_id` for future result correlation. A
+call-only response has empty text. No tool runs and no result goes back to
+the model.
+
+**Treat all requests as untrusted data.** A missing or blank call ID, an
+unadvertised name, or arguments that fail to decode to a JSON object cause
+the entire response to fail with `LLMAPIError`. Tool-specific checks such as
+required arguments remain in the registry. Never forward requests directly
+to `invoke`.
+
+The provider converts copies of the registry definitions to Responses API
+[function tools](https://developers.openai.com/api/docs/guides/function-calling/).
+It sets `strict: false` to keep optional fields out of `required` and removes
+schema `default` annotations. Omitted arguments stay absent, preserving the
+tool defaults of `overwrite=False` and a 30-second timeout.
+
+For `execute.argv`, the provider sends a nonempty array of strings
+(`minItems: 1`, `items: {"type": "string"}`). It describes the nonblank
+program name requirement in words to avoid relying on Draft 2020-12
+`prefixItems` support. Later arguments may be empty strings. The registry
+retains the original schema and validates the first item separately.
 
 ## Development
 

@@ -4,6 +4,7 @@ import pytest
 
 from mini_agent_cli.conversation import Conversation
 from mini_agent_cli.llm import LLMError, LLMResponse, LLMTimeoutError, Message
+from mini_agent_cli.tool_types import ToolDefinition
 
 
 class FakeProvider:
@@ -11,7 +12,13 @@ class FakeProvider:
         self.results = iter(results)
         self.calls: list[tuple[Message, ...]] = []
 
-    def generate(self, messages: Sequence[Message]) -> LLMResponse:
+    def generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolDefinition] | None = None,
+    ) -> LLMResponse:
+        assert tools is None
         self.calls.append(tuple(messages))
         result = next(self.results)
         if isinstance(result, LLMError):
