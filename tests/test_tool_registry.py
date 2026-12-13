@@ -169,6 +169,25 @@ def test_invalid_calls_never_dispatch(
     assert tools.mock_calls == []
 
 
+def test_preflight_without_dispatch(tools: Mock) -> None:
+    registry = ToolRegistry(tools)
+    registry.validate("read", {"path": "file"})
+    registry.validate("write", {"path": "file", "content": ""})
+    registry.validate("edit", {"path": "file", "old_text": "a", "new_text": ""})
+    registry.validate("execute", {"argv": ["prog", ""], "timeout": 1})
+    assert tools.mock_calls == []
+
+
+def test_preflight_preserves_trusted_failures(tmp_path: Path) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    with pytest.raises(ValueError):
+        registry.validate("read", {"path": " "})
+    with pytest.raises(ValueError):
+        registry.validate("execute", {"argv": ["bad\x00"]})
+    assert not registry.invoke("read", {"path": " "}).ok
+    assert not registry.invoke("execute", {"argv": ["bad\x00"]}).ok
+
+
 @pytest.mark.parametrize("overwrite", [0, 1, "false", None])
 def test_invalid_overwrite(tools: Mock, overwrite: object) -> None:
     with pytest.raises(ValueError, match="overwrite"):

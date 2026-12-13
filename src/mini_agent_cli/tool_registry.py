@@ -1,7 +1,10 @@
 """Discover and invoke workspace tools from trusted Python code."""
 
 import math
+from collections.abc import Callable
 from copy import deepcopy
+from functools import partial
+from pathlib import Path
 
 from mini_agent_cli.tool_types import ToolDefinition as ToolDefinition
 from mini_agent_cli.tools import (
@@ -10,6 +13,8 @@ from mini_agent_cli.tools import (
     ReadResult,
     WorkspaceTools,
     WriteResult,
+    validate_command_text,
+    validate_path_text,
 )
 
 type ToolResult = ReadResult | WriteResult | EditResult | ExecuteResult
@@ -80,13 +85,17 @@ _TOOL_DEFINITIONS: list[ToolDefinition] = [
 ]
 
 
+class UnknownToolError(ValueError):
+    """The requested name is not registered."""
+
+
 def _validate_fields(name: str, arguments: object) -> dict[str, object]:
     for definition in _TOOL_DEFINITIONS:
         if definition["name"] == name:
             schema = definition["parameters"]
             break
     else:
-        raise ValueError(f"Unknown tool: {name!r}.")
+        raise UnknownToolError(f"Unknown tool: {name!r}.")
 
     if not isinstance(arguments, dict) or not all(
         isinstance(key, str) for key in arguments
@@ -144,23 +153,48 @@ class ToolRegistry:
         """Return independent, JSON-serializable definitions without running tools."""
         return deepcopy(_TOOL_DEFINITIONS)
 
+    @property
+    def workspace_root(self) -> Path:
+        return self._tools.workspace_root
+
+    def resolve_path(self, path: str) -> Path:
+        return self._tools.resolve_path(path)
+
+    def validate(self, name: str, arguments: dict[str, object]) -> None:
+        """Preflight untrusted input without invoking a tool."""
+        self._prepare(name, arguments)
+        # Direct trusted calls report these errors as typed tool results.
+        if name == "execute":
+            argv = arguments["argv"]
+            assert isinstance(argv, list)
+            validate_command_text(argv)
+        else:
+            path = arguments["path"]
+            assert isinstance(path, str)
+            validate_path_text(path)
+
     def invoke(self, name: str, arguments: object) -> ToolResult:
         """Raise ValueError for invalid calls and preserve tool results verbatim."""
+        return self._prepare(name, arguments)()
+
+    def _prepare(self, name: str, arguments: object) -> Callable[[], ToolResult]:
         args = _validate_fields(name, arguments)
         match name:
             case "read":
-                return self._tools.read(_require_string(name, "path", args["path"]))
+                return partial(
+                    self._tools.read, _require_string(name, "path", args["path"])
+                )
             case "write":
                 path = _require_string(name, "path", args["path"])
                 content = _require_string(name, "content", args["content"])
                 if "overwrite" not in args:
-                    return self._tools.write(path, content)
+                    return partial(self._tools.write, path, content)
                 overwrite = args["overwrite"]
                 if not isinstance(overwrite, bool):
                     raise ValueError(
                         "Tool 'write' argument 'overwrite' must be a boolean."
                     )
-                return self._tools.write(path, content, overwrite=overwrite)
+                return partial(self._tools.write, path, content, overwrite=overwrite)
             case "edit":
                 path = _require_string(name, "path", args["path"])
                 old_text = _require_string(name, "old_text", args["old_text"])
@@ -169,13 +203,15 @@ class ToolRegistry:
                     raise ValueError(
                         "Tool 'edit' argument 'old_text' must not be empty."
                     )
-                return self._tools.edit(path, old_text, new_text)
+                return partial(self._tools.edit, path, old_text, new_text)
             case "execute":
                 argv = _validate_argv(args["argv"])
                 if "timeout" not in args:
-                    return self._tools.execute(argv)
-                return self._tools.execute(
-                    argv, timeout=_validate_timeout(args["timeout"])
+                    return partial(self._tools.execute, argv)
+                return partial(
+                    self._tools.execute,
+                    argv,
+                    timeout=_validate_timeout(args["timeout"]),
                 )
             case _:
                 raise ValueError(f"Unknown tool: {name!r}.")
