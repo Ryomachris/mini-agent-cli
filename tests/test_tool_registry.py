@@ -1,0 +1,238 @@
+import json
+import sys
+from pathlib import Path
+from unittest.mock import Mock, call, create_autospec
+
+import pytest
+
+from mini_agent_cli.tool_registry import ToolRegistry, ToolResult
+from mini_agent_cli.tools import (
+    EditResult,
+    ExecuteResult,
+    ReadResult,
+    WorkspaceTools,
+    WriteResult,
+)
+
+
+@pytest.fixture
+def tools() -> Mock:
+    mock: Mock = create_autospec(WorkspaceTools, instance=True, spec_set=True)
+    return mock
+
+
+def test_discovery_is_offline_and_returns_independent_definitions(
+    tools: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = ToolRegistry(tools)
+
+    def unexpected_io(*args: object, **kwargs: object) -> None:
+        pytest.fail("Tool discovery attempted I/O")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", unexpected_io)
+        patch.setattr(Path, "stat", unexpected_io)
+        patch.setattr("subprocess.run", unexpected_io)
+        definitions = registry.list_tools()
+
+    assert tools.mock_calls == []
+    assert [item["name"] for item in definitions] == [
+        "read",
+        "write",
+        "edit",
+        "execute",
+    ]
+    assert all(item["description"].strip() for item in definitions)
+    assert json.loads(json.dumps(definitions, allow_nan=False)) == definitions
+    definitions[0]["parameters"]["properties"].clear()
+    assert "path" in registry.list_tools()[0]["parameters"]["properties"]
+
+
+def test_parameter_schemas(tools: Mock) -> None:
+    schemas = {
+        item["name"]: item["parameters"] for item in ToolRegistry(tools).list_tools()
+    }
+    for schema in schemas.values():
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+
+    assert schemas["read"]["required"] == ["path"]
+    assert schemas["read"]["properties"] == {"path": {"type": "string"}}
+    assert schemas["write"]["required"] == ["path", "content"]
+    assert schemas["write"]["properties"] == {
+        "path": {"type": "string"},
+        "content": {"type": "string"},
+        "overwrite": {"type": "boolean", "default": False},
+    }
+    assert schemas["edit"]["required"] == ["path", "old_text", "new_text"]
+    assert schemas["edit"]["properties"] == {
+        "path": {"type": "string"},
+        "old_text": {"type": "string", "minLength": 1},
+        "new_text": {"type": "string"},
+    }
+    assert schemas["execute"]["required"] == ["argv"]
+    properties = schemas["execute"]["properties"]
+    assert set(properties) == {"argv", "timeout"}
+    assert properties["argv"] == {
+        "type": "array",
+        "minItems": 1,
+        "prefixItems": [{"type": "string", "pattern": r"\S"}],
+        "items": {"type": "string"},
+    }
+    assert properties["timeout"]["type"] == "number"
+    assert properties["timeout"]["exclusiveMinimum"] == 0
+    assert properties["timeout"]["default"] == 30
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected_call", "result"),
+    [
+        (
+            "read",
+            {"path": "a"},
+            call.read("a"),
+            ReadResult(False, "a", error="Missing"),
+        ),
+        (
+            "write",
+            {"path": "a", "content": ""},
+            call.write("a", ""),
+            WriteResult(True, "a"),
+        ),
+        (
+            "write",
+            {"path": "a", "content": "b", "overwrite": True},
+            call.write("a", "b", overwrite=True),
+            WriteResult(True, "a", bytes_written=1),
+        ),
+        (
+            "edit",
+            {"path": "a", "old_text": " ", "new_text": ""},
+            call.edit("a", " ", ""),
+            EditResult(True, "a", replacements=1),
+        ),
+        (
+            "execute",
+            {"argv": ["prog", ""]},
+            call.execute(["prog", ""]),
+            ExecuteResult(True, ("prog", ""), exit_code=2),
+        ),
+        (
+            "execute",
+            {"argv": ["prog"], "timeout": 0.5},
+            call.execute(["prog"], timeout=0.5),
+            ExecuteResult(False, ("prog",), timed_out=True),
+        ),
+    ],
+)
+def test_dispatch_once_and_preserve_result(
+    tools: Mock,
+    name: str,
+    arguments: dict[str, object],
+    expected_call: object,
+    result: ToolResult,
+) -> None:
+    getattr(tools, name).return_value = result
+    assert ToolRegistry(tools).invoke(name, arguments) is result
+    assert tools.mock_calls == [expected_call]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "message"),
+    [
+        ("_resolve_path", {"path": "a"}, "Unknown tool"),
+        ("workspace_root", {}, "Unknown tool"),
+        ("delete", {}, "Unknown tool"),
+        ("read", None, "object"),
+        ("read", [], "object"),
+        ("read", "{}", "object"),
+        ("read", {1: "a"}, "string keys"),
+        ("read", {}, "path"),
+        ("read", {"path": "a", "workspace_root": "."}, "workspace_root"),
+        ("read", {"path": Path("a")}, "path"),
+        ("write", {"path": "a"}, "content"),
+        ("write", {"path": 1, "content": "b"}, "path"),
+        ("write", {"path": "a", "content": None}, "content"),
+        ("edit", {"path": "a", "old_text": "b"}, "new_text"),
+        ("edit", {"path": "a", "old_text": "", "new_text": "c"}, "old_text"),
+        ("edit", {"path": "a", "old_text": 1, "new_text": "c"}, "old_text"),
+        ("edit", {"path": "a", "old_text": "b", "new_text": None}, "new_text"),
+        ("execute", {}, "argv"),
+        ("execute", {"argv": ["prog"], "shell": True}, "shell"),
+    ],
+)
+def test_invalid_calls_never_dispatch(
+    tools: Mock, name: str, arguments: object, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        ToolRegistry(tools).invoke(name, arguments)
+    assert tools.mock_calls == []
+
+
+@pytest.mark.parametrize("overwrite", [0, 1, "false", None])
+def test_invalid_overwrite(tools: Mock, overwrite: object) -> None:
+    with pytest.raises(ValueError, match="overwrite"):
+        ToolRegistry(tools).invoke(
+            "write", {"path": "a", "content": "b", "overwrite": overwrite}
+        )
+    assert tools.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "argv", ["prog", ("prog",), [], [""], [" \t"], [1], ["prog", None]]
+)
+def test_invalid_argv(tools: Mock, argv: object) -> None:
+    with pytest.raises(ValueError, match="argv"):
+        ToolRegistry(tools).invoke("execute", {"argv": argv})
+    assert tools.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [
+        True,
+        False,
+        0,
+        -1,
+        "30",
+        None,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+    ],
+)
+def test_invalid_timeout(tools: Mock, timeout: object) -> None:
+    with pytest.raises(ValueError, match="timeout"):
+        ToolRegistry(tools).invoke("execute", {"argv": ["prog"], "timeout": timeout})
+    assert tools.mock_calls == []
+
+
+def test_file_roundtrip_and_implicit_overwrite_refusal(tmp_path: Path) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    path = "notes.txt"
+    assert registry.invoke("write", {"path": path, "content": "hello"}).ok
+    assert registry.invoke("read", {"path": path}) == ReadResult(True, path, "hello")
+    assert registry.invoke(
+        "edit", {"path": path, "old_text": "hello", "new_text": "world"}
+    ) == EditResult(True, path, replacements=1)
+    refused = registry.invoke("write", {"path": path, "content": "other"})
+    assert isinstance(refused, WriteResult) and not refused.ok and refused.error
+    assert registry.invoke("read", {"path": path}) == ReadResult(True, path, "world")
+
+
+@pytest.mark.parametrize("exit_code", [0, 2])
+def test_completed_process(tmp_path: Path, exit_code: int) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    argv = [sys.executable, "-c", f"raise SystemExit({exit_code})"]
+    result = registry.invoke("execute", {"argv": argv, "timeout": 5})
+    assert result == ExecuteResult(True, tuple(argv), exit_code=exit_code)
+
+
+def test_launch_failure(tmp_path: Path) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    result = registry.invoke("execute", {"argv": [str(tmp_path / "missing-program")]})
+    assert isinstance(result, ExecuteResult)
+    assert not result.ok and result.error
+    assert result.exit_code is None
+    assert not result.timed_out
