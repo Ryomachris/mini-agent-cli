@@ -1,8 +1,10 @@
-"""Provider-independent text generation contract."""
+"""Provider-independent model generation contract."""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
+
+from .tool_types import ToolDefinition
 
 type MessageRole = Literal["system", "user", "assistant"]
 
@@ -14,8 +16,18 @@ class Message:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """An untrusted request from the model, with decoded JSON arguments."""
+
+    call_id: str
+    name: str
+    arguments: dict[str, object]
+
+
+@dataclass(frozen=True)
 class LLMResponse:
     text: str
+    tool_calls: tuple[ToolCall, ...] = ()
 
 
 class LLMError(Exception):
@@ -31,10 +43,15 @@ class LLMTimeoutError(LLMError):
 
 
 class LLMAPIError(LLMError):
-    """The request failed or returned no usable text."""
+    """The request failed or returned an unusable response."""
 
 
 class LLMProvider(Protocol):
-    def generate(self, messages: Sequence[Message]) -> LLMResponse:
-        """Generate text synchronously from a nonempty sequence of messages."""
+    def generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolDefinition] | None = None,
+    ) -> LLMResponse:
+        """Generate text or tool requests synchronously without running tools."""
         ...
