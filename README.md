@@ -4,8 +4,8 @@ A lightweight Python coding agent CLI built from scratch.
 
 This project explores how coding agents work without an agent framework.
 Run `mini-agent` for status or `mini-agent --help` for help without an API key.
-Use `mini-agent chat` for interactive text conversations. The CLI does not
-execute tools.
+Use `mini-agent chat` for text-only conversations or `mini-agent run TASK`
+for a single task with permission-checked tools.
 
 ## Getting started
 
@@ -43,12 +43,70 @@ Blank lines are ignored. Lines starting with `/` after trimming whitespace are
 handled locally, including unknown commands. To ask about an absolute path,
 put a few words before it. Ctrl+C or end of input also ends the session.
 
+## Run one agent task
+
+Set the [model configuration](#model-configuration) first. Each invocation
+starts with fresh history and can make multiple billable model requests.
+
+```sh
+uv run mini-agent run "Summarize README.md"
+uv run mini-agent run "Create notes.txt with a short project overview" --workspace .
+uv run mini-agent run "Explain the test instructions" --max-requests 10
+uv run mini-agent run "Read README.md and summarize it" --workspace . --max-requests 5
+```
+
+Provide a nonblank task and an existing workspace directory (default current
+directory). The positive request limit defaults to five, including the first
+request and failed attempts. A final batch of tool calls at the limit is
+skipped. One request can contain several calls.
+
+**Choose a trusted workspace and provider.** Ordinary files may be read
+automatically. The [sensitive name checks](#authorizing-a-tool-call) cannot
+identify every secret. File contents and command output may be sent to the
+provider repeatedly. **Approved commands are not sandboxed** and can access
+environment variables and files outside the workspace.
+
+Review each proposed write, edit or command separately. Check the call ID,
+workspace, resolved file target, full text or individual command arguments
+and any defaults. Quoted values escape controls and backslashes. At
+`Approve this action? [y/N]`, type `y` or `yes` and press Enter to approve
+only that call. Case and surrounding spaces or tabs are ignored. Other answers,
+blank input, Ctrl+C during approval, EOF and failed prompts deny the call.
+Both stdin and stderr must be interactive. Redirecting either denies review
+without printing the proposed arguments. Piping `yes` cannot grant approval.
+Automatic reads and policy denials do not prompt.
+
+Wait for each prompt before typing. After displaying the review, the CLI
+discards queued input and reads one short line directly from the Windows
+console or a POSIX terminal in canonical mode. It bypasses Python's buffered
+input. Unsupported terminals, failed input checks and incomplete lines deny
+approval. Do not paste multiple answers. A terminal may still deliver pasted
+text after the queue has been cleared.
+
+Only the final answer goes to stdout. Warnings, reviews, errors and the
+ordered tool summary go to stderr. Redirect stdout to save just the answer.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | `completed` with a final answer, even if a tool failed or was denied |
+| 1 | Configuration or runtime failure, `max_requests`, `invalid_response` or `provider_error` |
+| 2 | Invalid command arguments |
+| 130 | Task interrupted outside approval during execution |
+
+Check the summary for each tool status and command exit code. An executed
+command can return a nonzero code. Earlier changes persist after failure or
+interruption. If execution is interrupted before the agent returns a result,
+the summary may be unavailable.
+
 ## Project structure
 
 - `src/mini_agent_cli/cli.py` defines the Typer application.
 - `src/mini_agent_cli/repl.py` reads input and handles local commands.
-- `src/mini_agent_cli/rendering.py` displays replies as plain text and escapes
-  terminal controls.
+- `src/mini_agent_cli/approval.py` asks for one terminal decision per review.
+- `src/mini_agent_cli/terminal_input.py` clears queued input and reads approval
+  lines directly from the terminal.
+- `src/mini_agent_cli/rendering.py` displays replies, reviews and summaries
+  and escapes terminal controls.
 - `src/mini_agent_cli/conversation.py` manages in-memory message history.
 - `src/mini_agent_cli/agent.py` runs one bounded task with permission checks.
 - `src/mini_agent_cli/config.py` loads and validates model settings on demand.
@@ -71,8 +129,8 @@ put a few words before it. Ctrl+C or end of input also ends the session.
 
 ## Model configuration
 
-Only starting a chat loads these settings in the CLI. Status, help (including
-`mini-agent chat --help`) and offline tests work without them.
+Starting a chat or running a task loads these settings. Status, help
+(including `mini-agent run --help`) and offline tests work without them.
 
 | Variable | Required | Purpose |
 | --- | --- | --- |
@@ -123,8 +181,7 @@ print(result.exit_code, result.stdout.strip())
 
 Limitations:
 
-- Tools are synchronous and callable from Python only; the CLI and model
-  provider do not invoke them yet.
+- Tools are synchronous. The `run` command routes calls through the executor.
 - `read`, `write` and `edit` work with UTF-8 text files inside the configured
   workspace root and reject path traversal and symlink escapes.
 - `execute` runs commands from the workspace root with `shell=False` and no
@@ -164,7 +221,7 @@ is nonzero. A launch failure has `ok=False` and `exit_code=None`.
 
 **Trusted callers only.** Validation does not authorize commands or confine
 subprocesses to the workspace. Never pass model output directly to the registry.
-The CLI and chat provider do not invoke tools.
+The `chat` command stays text-only.
 
 ## Inspecting model tool requests
 

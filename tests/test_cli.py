@@ -20,7 +20,9 @@ def provider(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
         yield constructor
 
 
-@pytest.mark.parametrize("args", [["--help"], ["chat", "--help"], []])
+@pytest.mark.parametrize(
+    "args", [["--help"], ["chat", "--help"], ["run", "--help"], []]
+)
 def test_without_config(args: list[str], provider: Mock) -> None:
     with patch.object(Config, "from_env") as load:
         result = runner.invoke(app, args)
@@ -30,9 +32,12 @@ def test_without_config(args: list[str], provider: Mock) -> None:
     provider.assert_not_called()
     if args:
         assert "Usage" in result.output
-        assert "chat" in result.output
+        commands = ["chat", "run"] if args == ["--help"] else args[:1]
+        for command in commands:
+            assert command in result.output
     else:
         assert "mini-agent is ready" in result.output
+        assert "mini-agent run" in result.output and "coming soon" not in result.output
 
 
 @pytest.mark.parametrize(
