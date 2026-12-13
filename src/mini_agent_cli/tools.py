@@ -50,6 +50,16 @@ def _coerce_output(value: str | bytes | None) -> str:
     return value
 
 
+def validate_path_text(raw: str) -> None:
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError("Path must be a non-empty valid path.")
+
+
+def validate_command_text(argv: Sequence[str]) -> None:
+    if any("\x00" in arg for arg in argv):
+        raise ValueError("argv must not contain NUL bytes.")
+
+
 class WorkspaceTools:
     """Basic file and command tools confined to a workspace directory."""
 
@@ -69,10 +79,19 @@ class WorkspaceTools:
     def workspace_root(self) -> Path:
         return self._workspace_root
 
+    def resolve_path(self, path: str) -> Path:
+        """Check workspace boundaries without opening the target."""
+        target = self._resolve_path(path)
+        if isinstance(target, str):
+            raise ValueError(target)
+        return target[1]
+
     def _resolve_path(self, path: Path | str) -> tuple[Path, Path] | str:
         raw = str(path)
-        if not raw or not raw.strip() or "\x00" in raw:
-            return "Path must be a non-empty valid path."
+        try:
+            validate_path_text(raw)
+        except ValueError as exc:
+            return str(exc)
 
         requested = Path(raw)
         if ".." in requested.parts:
@@ -273,10 +292,10 @@ class WorkspaceTools:
         args = tuple(argv)
         if not args:
             return ExecuteResult(ok=False, argv=(), error="argv must not be empty.")
-        if any("\x00" in arg for arg in args):
-            return ExecuteResult(
-                ok=False, argv=(), error="argv must not contain NUL bytes."
-            )
+        try:
+            validate_command_text(args)
+        except ValueError as exc:
+            return ExecuteResult(ok=False, argv=(), error=str(exc))
         if not args[0].strip():
             return ExecuteResult(
                 ok=False, argv=(), error="Executable name must not be blank."

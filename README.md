@@ -61,6 +61,8 @@ put a few words before it. Ctrl+C or end of input also ends the session.
   `read`, `write`, `edit` and `execute` tools.
 - `src/mini_agent_cli/tool_registry.py` lists tool definitions and validates
   arguments before dispatching calls to an existing `WorkspaceTools` instance.
+- `src/mini_agent_cli/permissions.py` defines the default policy and review context.
+- `src/mini_agent_cli/tool_executor.py` authorizes one untrusted request at a time.
 - `tests/` covers the CLI, conversations, rendering, settings, provider and
   basic tools offline.
 - `pyproject.toml` defines the command, dependencies and development tools.
@@ -126,8 +128,8 @@ Limitations:
   workspace root and reject path traversal and symlink escapes.
 - `execute` runs commands from the workspace root with `shell=False` and no
   process sandboxing. It is intended for trusted callers only: commands can
-  access resources outside the workspace, and model-generated commands must not
-  be executed.
+  access resources outside the workspace. Route model requests through
+  `ToolExecutor` for permission checks and per-call approval.
 
 ## Tool registry
 
@@ -215,6 +217,70 @@ For `execute.argv`, the provider sends a nonempty array of strings
 program name requirement in words to avoid relying on Draft 2020-12
 `prefixItems` support. Later arguments may be empty strings. The registry
 retains the original schema and validates the first item separately.
+
+## Authorizing a tool call
+
+Pass one untrusted `ToolCall` to `ToolExecutor.execute()` from Python. The
+provider and interactive chat never dispatch calls or submit results.
+
+| Request | Default decision |
+| --- | --- |
+| Ordinary workspace read | ALLOW |
+| Sensitive read, unsafe file path or unknown tool | DENY |
+| Valid write, edit or command | ASK |
+
+The executor checks arguments and workspace boundaries before review. The
+default policy checks both the requested and resolved file names for reads.
+It blocks `.env`, `.env.*`, `id_rsa`, `id_ed25519` and `*.key` case-insensitively.
+This small list cannot identify every secret or hard link. Writes and edits
+to sensitive names still require review.
+
+This offline example reads the README and declines a proposed write.
+
+```python
+from pathlib import Path
+
+from mini_agent_cli.llm import ToolCall
+from mini_agent_cli.permissions import PermissionRequest
+from mini_agent_cli.tool_executor import ToolExecutor
+from mini_agent_cli.tool_registry import ToolRegistry
+from mini_agent_cli.tools import WorkspaceTools
+
+
+def review(request: PermissionRequest) -> bool:
+    # A trusted application can present request.call, workspace_root and
+    # resolved_path to its reviewer here. Decline by default.
+    return False
+
+
+registry = ToolRegistry(WorkspaceTools(Path(".")))
+executor = ToolExecutor(registry, approval_handler=review)
+read = executor.execute(ToolCall("r1", "read", {"path": "README.md"}))
+print(read.call_id, read.status.value)
+write = executor.execute(
+    ToolCall("w1", "write", {"path": "notes.txt", "content": "hello"})
+)
+print(write.call_id, write.status.value)
+```
+
+Use `policy=` to inject a trusted replacement with a `decide(request)` method.
+The policy and reviewer receive separate copies of the call ID, name, arguments
+and workspace context. Only an explicit `True` approves an ASK request. Missing,
+cancelled or failing reviews deny execution. Repeating a call requires a fresh
+decision. The executor rechecks file targets before dispatch, but filesystem
+changes can still race with the actual operation.
+
+The outcome preserves the call ID, name, permission decision and status.
+`INVALID` and `DENIED` mean no dispatch. Inspect `error` for the reason.
+`EXECUTED` and `FAILED` preserve the typed `result` when the tool returned one.
+Check `ExecuteResult.exit_code` even for `EXECUTED`. A nonzero exit code still
+means the process completed. Unexpected dispatch exceptions yield `FAILED`
+without a result and are never retried.
+
+**Approval does not sandbox commands.** An approved process can access files
+outside the workspace, including secrets. Review the complete command and its
+arguments. Direct calls to `ToolRegistry.invoke()` and `WorkspaceTools` bypass
+the policy and remain for trusted callers only.
 
 ## Development
 
