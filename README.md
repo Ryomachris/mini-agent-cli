@@ -4,8 +4,9 @@ A lightweight Python coding agent CLI built from scratch.
 
 This project explores how coding agents work without an agent framework.
 Run `mini-agent` for status or `mini-agent --help` for help without an API key.
-Use `mini-agent chat` for text-only conversations or `mini-agent run TASK`
-for a single task with permission-checked tools.
+Use `mini-agent chat` for text-only conversations, `mini-agent chat --tools`
+for multi-turn interactive agent sessions or `mini-agent run TASK` for a single
+task with permission-checked tools.
 
 ## Getting started
 
@@ -27,11 +28,25 @@ Sending a message makes a live request and may incur charges.
 ```sh
 uv run mini-agent chat
 uv run mini-agent chat --system "Explain Python concepts with short examples."
+uv run mini-agent chat --tools --workspace . --max-requests 5
 ```
 
+By default, `mini-agent chat` is text-only and offers no workspace tools. Pass
+`--tools` to enable the four workspace tools (`read`, `write`, `edit` and
+`execute`) with the same [per-call approval](#run-one-agent-task) and default
+[permission policy](#authorizing-a-tool-call) as `mini-agent run`. `--workspace`
+(default `.`) and `--max-requests` (default `5`, counted per turn) require
+`--tools`.
+
 Enter one message per line. Each request includes the optional system message
-and all successful turns in the current session. Failed turns are discarded.
-History lives in memory and is lost when you exit.
+and all completed turns in the current session. With `--tools`, completed turns
+also retain their intermediate tool calls and outputs so follow-up turns do not
+need to re-read files, which means file contents and command output continue to
+be sent to the provider until `/clear` or exit. Incomplete or interrupted turns
+are not saved to conversation history, though earlier filesystem side effects
+persist. Ctrl+C during an active `--tools` turn cancels that turn and returns
+to `You>`, while Ctrl+C or end of input at `You>` ends the session. History
+lives in memory and is lost when you exit.
 
 | Command | Action |
 | --- | --- |
@@ -108,10 +123,11 @@ the summary may be unavailable.
 - `src/mini_agent_cli/rendering.py` displays replies, reviews and summaries
   and escapes terminal controls.
 - `src/mini_agent_cli/conversation.py` manages in-memory message history.
-- `src/mini_agent_cli/agent.py` runs one bounded task with permission checks.
+- `src/mini_agent_cli/agent.py` runs bounded single-turn tasks and multi-turn
+  agent sessions with permission checks.
 - `src/mini_agent_cli/config.py` loads and validates model settings on demand.
-- `src/mini_agent_cli/llm.py` defines messages, responses, provider errors and
-  the `LLMProvider` protocol.
+- `src/mini_agent_cli/llm.py` defines messages, steps, responses, provider
+  errors and provider protocols.
 - `src/mini_agent_cli/openai_provider.py` uses the OpenAI Responses API to
   return text and structured tool requests.
 - `src/mini_agent_cli/tool_types.py` defines the tool schema types shared by
@@ -181,7 +197,8 @@ print(result.exit_code, result.stdout.strip())
 
 Limitations:
 
-- Tools are synchronous. The `run` command routes calls through the executor.
+- Tools are synchronous. `mini-agent run` and `mini-agent chat --tools` route
+  calls through the executor.
 - `read`, `write` and `edit` work with UTF-8 text files inside the configured
   workspace root and reject path traversal and symlink escapes.
 - `execute` runs commands from the workspace root with `shell=False` and no
@@ -221,12 +238,13 @@ is nonzero. A launch failure has `ok=False` and `exit_code=None`.
 
 **Trusted callers only.** Validation does not authorize commands or confine
 subprocesses to the workspace. Never pass model output directly to the registry.
-The `chat` command stays text-only.
+The `chat` command stays text-only unless `--tools` is passed.
 
 ## Inspecting model tool requests
 
 Python callers choose which definitions to offer on each request. By default
-the provider offers no tools. Interactive chat stays text-only.
+the provider offers no tools, and `mini-agent chat` without `--tools` stays
+text-only.
 
 This example makes one live model request and may incur charges. It offers
 only `read` and inspects any requests without opening the requested file.
@@ -279,7 +297,8 @@ retains the original schema and validates the first item separately.
 ## Authorizing a tool call
 
 Pass one untrusted `ToolCall` to `ToolExecutor.execute()` from Python. The
-provider never executes tools. Interactive chat stays text-only.
+provider never executes tools, and `mini-agent chat` without `--tools` stays
+text-only.
 
 | Request | Default decision |
 | --- | --- |

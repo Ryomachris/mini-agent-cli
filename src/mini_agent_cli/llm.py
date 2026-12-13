@@ -48,6 +48,9 @@ class AgentStep:
     outputs: tuple[ToolOutput, ...]
 
 
+type HistoryItem = Message | AgentStep
+
+
 class LLMError(Exception):
     """Base class for model provider failures."""
 
@@ -84,4 +87,16 @@ class AgentProvider(Protocol):
         steps: Sequence[AgentStep],
     ) -> LLMResponse:
         """Continue the original task using all completed steps in order."""
+        ...
+
+
+class SessionProvider(Protocol):
+    def generate(
+        self,
+        messages: Sequence[HistoryItem],
+        *,
+        tools: Sequence[ToolDefinition],
+        steps: Sequence[AgentStep],
+    ) -> LLMResponse:
+        """Continue a session using committed history and current-turn steps."""
         ...

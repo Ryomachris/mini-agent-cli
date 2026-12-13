@@ -3,13 +3,20 @@ from pathlib import Path
 
 import pytest
 
+from mini_agent_cli.agent import AgentResult, AgentStopReason
 from mini_agent_cli.llm import ToolCall
-from mini_agent_cli.permissions import PermissionRequest
+from mini_agent_cli.permissions import PermissionDecision, PermissionRequest
 from mini_agent_cli.rendering import (
     sanitize_terminal_text,
+    show_agent_chat_start,
+    show_agent_reply,
     show_approval_request,
+    show_incomplete_turn,
     show_reply,
+    show_turn_outcomes,
 )
+from mini_agent_cli.tool_executor import ExecutionStatus, ToolExecutionOutcome
+from mini_agent_cli.tools import ExecuteResult
 
 
 @pytest.mark.parametrize(
@@ -68,3 +75,38 @@ def test_explicit_arguments(
     assert expected in err and "default" not in err
     if call.name == "execute":
         assert "timeout: 2" in err
+
+
+def test_agent_chat_rendering(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    show_agent_chat_start(tmp_path)
+    out, err = capsys.readouterr()
+    assert not out
+    assert "mini-agent chat --tools" in err
+    assert json.dumps(str(tmp_path), ensure_ascii=False) in err
+    assert "until /clear" in err and "NOT sandboxed" in err
+
+    show_turn_outcomes(())
+    assert capsys.readouterr() == ("", "")
+
+    outcome = ToolExecutionOutcome(
+        "c1",
+        "execute",
+        ExecutionStatus.EXECUTED,
+        PermissionDecision.ASK,
+        result=ExecuteResult(ok=True, argv=("prog",), exit_code=3),
+    )
+    show_turn_outcomes((outcome,))
+    show_agent_reply("[red]ok[/red]\x1b[2J\u202e")
+    out, err = capsys.readouterr()
+    assert "Tools (1):" in err and "1. execute  executed (exit 3)" in err
+    assert "Assistant>" in out and r"[red]ok[/red]\x1b[2J\u202e" in out
+
+    incomplete = AgentResult(AgentStopReason.MAX_REQUESTS, 5, (outcome,))
+    show_incomplete_turn(incomplete)
+    out, err = capsys.readouterr()
+    assert not out
+    assert "Turn summary" in err and "Stop: max_requests" in err
+    assert "Turn not saved to conversation history." in err
+    assert "Earlier filesystem changes may persist." in err
