@@ -239,6 +239,7 @@ class AgentSession:
         if not prompt.strip():
             raise ValueError("Message must not be blank.")
 
+        self._last_outcomes = ()
         user = Message("user", prompt)
         turn_messages: tuple[HistoryItem, ...] = (*deepcopy(self._history), user)
         advertised = {tool["name"] for tool in self._tools}

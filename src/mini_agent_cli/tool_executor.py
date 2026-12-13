@@ -40,10 +40,12 @@ class ToolExecutor:
         *,
         policy: PermissionPolicy | None = None,
         approval_handler: ApprovalHandler | None = None,
+        propagate_approval_interrupt: bool = False,
     ) -> None:
         self._registry = registry
         self._policy = DefaultPermissionPolicy() if policy is None else policy
         self._approval_handler = approval_handler
+        self._propagate_approval_interrupt = propagate_approval_interrupt
 
     def _approved(self, request: PermissionRequest) -> bool:
         if self._approval_handler is None:
@@ -51,7 +53,11 @@ class ToolExecutor:
         review = deepcopy(request)
         try:
             return self._approval_handler(review) is True and review == request
-        except (Exception, KeyboardInterrupt, CancelledError):
+        except KeyboardInterrupt:
+            if self._propagate_approval_interrupt:
+                raise
+            return False
+        except (Exception, CancelledError):
             return False
 
     def execute(self, call: ToolCall) -> ToolExecutionOutcome:

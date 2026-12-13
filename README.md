@@ -44,8 +44,9 @@ also retain their intermediate tool calls and outputs so follow-up turns do not
 need to re-read files, which means file contents and command output continue to
 be sent to the provider until `/clear` or exit. Incomplete or interrupted turns
 are not saved to conversation history, though earlier filesystem side effects
-persist. Ctrl+C during an active `--tools` turn cancels that turn and returns
-to `You>`, while Ctrl+C or end of input at `You>` ends the session. History
+persist. Ctrl+C during an active `--tools` turn, including at an approval
+prompt, cancels the turn and returns to `You>`. Answer `n` to deny only the
+current call. Ctrl+C or end of input at `You>` ends the session. History
 lives in memory and is lost when you exit.
 
 | Command | Action |
@@ -56,7 +57,7 @@ lives in memory and is lost when you exit.
 
 Blank lines are ignored. Lines starting with `/` after trimming whitespace are
 handled locally, including unknown commands. To ask about an absolute path,
-put a few words before it. Ctrl+C or end of input also ends the session.
+put a few words before it.
 
 ## Run one agent task
 

@@ -1,6 +1,6 @@
 from collections.abc import Sequence
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -211,6 +211,29 @@ def test_incomplete_turn_rolls_back_history_but_preserves_outcomes_and_files(
     assert recovered.stop_reason is AgentStopReason.COMPLETED
     assert recovered.answer == "Recovered"
     assert provider.messages[-1] == (*before, Message("user", "Continue cleanly"))
+
+
+def test_interrupt_copying_history_clears_previous_outcomes(
+    registry: ToolRegistry, tmp_path: Path
+) -> None:
+    (tmp_path / "note").write_text("hello", encoding="utf-8")
+    read = ToolCall("r1", "read", {"path": "note"})
+    provider = SessionScript(LLMResponse("", (read,)), LLMResponse("Done"))
+    session = AgentSession(
+        provider, tools=registry.list_tools(), executor=ToolExecutor(registry)
+    )
+    session.send("Read note")
+    assert session.last_outcomes
+    before = session.history
+
+    with (
+        patch("mini_agent_cli.agent.deepcopy", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        session.send("Next")
+
+    assert session.last_outcomes == ()
+    assert session.history == before
 
 
 def test_keyboard_interrupt_mid_turn_rolls_back_and_records_partial_outcomes(

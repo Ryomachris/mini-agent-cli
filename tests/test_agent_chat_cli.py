@@ -5,6 +5,7 @@ from subprocess import CompletedProcess
 from unittest.mock import Mock, patch
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from mini_agent_cli.cli import app
@@ -44,8 +45,9 @@ def test_help_and_status_mention_tools(provider: Mock) -> None:
         help_result = runner.invoke(app, ["chat", "--help"])
         status_result = runner.invoke(app, [])
     assert help_result.exit_code == 0
+    help_text = Text.from_ansi(help_result.output).plain
     for flag in ("--tools", "--workspace", "--max-requests", "--system"):
-        assert flag in help_result.output
+        assert flag in help_text
     assert status_result.exit_code == 0
     assert "mini-agent chat --tools" in status_result.output
     load.assert_not_called()
@@ -246,6 +248,33 @@ def test_recover_after_incomplete_or_interrupted_turn(
     assert "Goodbye!" in result.stdout
     # Failed turn was discarded before "next clean turn".
     assert generate.call_args_list[-1].args[0] == (Message("user", "next clean turn"),)
+
+
+def test_interrupt_at_approval_cancels_batch_and_turn(
+    provider: Mock, terminal: Mock
+) -> None:
+    terminal.side_effect = ["yes", KeyboardInterrupt()]
+    second = ToolCall("w2", "write", {"path": "second.txt", "content": "stop"})
+    read = ToolCall("r1", "read", {"path": "notes.txt"})
+    generate = provider.return_value.generate
+    generate.side_effect = [
+        LLMResponse("", (WRITE_CALL, second, read)),
+        LLMResponse("Recovered"),
+    ]
+
+    result = runner.invoke(app, ["chat", "--tools"], input="first\nnext\n/exit\n")
+
+    assert result.exit_code == 0
+    assert "Turn interrupted." in result.stderr
+    assert "1. write  executed" in result.stderr
+    assert "Earlier filesystem changes may persist." in result.stderr
+    assert Path("notes.txt").exists()
+    assert not Path("second.txt").exists()
+    assert "read  executed" not in result.stderr
+    assert generate.call_count == 2
+    assert generate.call_args.args[0] == (Message("user", "next"),)
+    assert generate.call_args.kwargs["steps"] == ()
+    assert "Recovered" in result.stdout
 
 
 @pytest.mark.parametrize("trigger", ["eof", "interrupt"])

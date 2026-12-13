@@ -97,7 +97,9 @@ def chat(
         return
 
     registry = ToolRegistry(workspace_tools)
-    executor = ToolExecutor(registry, approval_handler=approve_action)
+    executor = ToolExecutor(
+        registry, approval_handler=approve_action, propagate_approval_interrupt=True
+    )
     session = AgentSession(
         provider,
         tools=registry.list_tools(),
