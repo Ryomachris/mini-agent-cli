@@ -8,7 +8,8 @@ review. Propose a plan and wait for approval before implementing an issue.
 If an approved plan needs a significant design change, discuss it first.
 
 - Stay within the issue scope. Preserve existing user changes.
-- Leave commits, pushes, PR creation and merges to the maintainer.
+- Only commit, push or create a PR when explicitly asked by the maintainer.
+  Leave merges to the maintainer.
 - Never include secrets or personal credentials in code, tests, logs or reports.
 
 ## Implementation

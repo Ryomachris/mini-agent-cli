@@ -6,12 +6,13 @@ from copy import deepcopy
 from typing import Never, cast
 
 import openai
-from openai.types.responses import FunctionToolParam, Response, ResponseInputParam
+from openai.types.responses import FunctionToolParam, Response
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from .config import Config
 from .llm import (
     AgentStep,
+    HistoryItem,
     LLMAPIError,
     LLMAuthenticationError,
     LLMResponse,
@@ -82,6 +83,20 @@ def _parse_tool_calls(
     return tuple(calls)
 
 
+def _append_step(request_input: list[ResponseInputItemParam], step: AgentStep) -> None:
+    # Replay our SDK output snapshots in order, including reasoning and phase.
+    for item in step.response.provider_items:
+        request_input.append(cast(ResponseInputItemParam, item))
+    for output in step.outputs:
+        request_input.append(
+            {
+                "type": "function_call_output",
+                "call_id": output.call_id,
+                "output": output.output,
+            }
+        )
+
+
 class OpenAIProvider:
     def __init__(self, config: Config, *, client: openai.OpenAI | None = None) -> None:
         self._model = config.model
@@ -97,29 +112,29 @@ class OpenAIProvider:
 
     def generate(
         self,
-        messages: Sequence[Message],
+        messages: Sequence[HistoryItem],
         *,
         tools: Sequence[ToolDefinition] | None = None,
         steps: Sequence[AgentStep] = (),
     ) -> LLMResponse:
-        if not messages or any(not message.content.strip() for message in messages):
+        if (
+            not messages
+            or not any(isinstance(item, Message) for item in messages)
+            or any(
+                isinstance(item, Message) and not item.content.strip()
+                for item in messages
+            )
+        ):
             raise ValueError("Provide at least one message and use nonblank content.")
 
-        request_input: ResponseInputParam = [
-            {"role": message.role, "content": message.content} for message in messages
-        ]
+        request_input: list[ResponseInputItemParam] = []
+        for entry in messages:
+            if isinstance(entry, Message):
+                request_input.append({"role": entry.role, "content": entry.content})
+            else:
+                _append_step(request_input, entry)
         for step in steps:
-            # Replay our SDK output snapshots in order, including reasoning and phase.
-            for item in step.response.provider_items:
-                request_input.append(cast(ResponseInputItemParam, item))
-            for output in step.outputs:
-                request_input.append(
-                    {
-                        "type": "function_call_output",
-                        "call_id": output.call_id,
-                        "output": output.output,
-                    }
-                )
+            _append_step(request_input, step)
         functions = [_to_function_tool(tool) for tool in tools or ()]
         advertised_names = {function["name"] for function in functions}
         try:

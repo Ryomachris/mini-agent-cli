@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from unittest.mock import Mock, call, patch
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from mini_agent_cli.cli import app
@@ -30,14 +31,15 @@ def test_without_config(args: list[str], provider: Mock) -> None:
     assert result.exit_code == 0
     load.assert_not_called()
     provider.assert_not_called()
+    output = Text.from_ansi(result.output).plain
     if args:
-        assert "Usage" in result.output
+        assert "Usage" in output
         commands = ["chat", "run"] if args == ["--help"] else args[:1]
         for command in commands:
-            assert command in result.output
+            assert command in output
     else:
-        assert "mini-agent is ready" in result.output
-        assert "mini-agent run" in result.output and "coming soon" not in result.output
+        assert "mini-agent is ready" in output
+        assert "mini-agent run" in output and "coming soon" not in output
 
 
 @pytest.mark.parametrize(

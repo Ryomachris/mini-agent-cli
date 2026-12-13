@@ -14,6 +14,6 @@ def approve_action(request: PermissionRequest) -> bool:
         terminal_input.discard_pending_input()
         rendering.show_approval_prompt()
         answer = terminal_input.read_terminal_line()
-    except (KeyboardInterrupt, EOFError, OSError, ValueError):
+    except (EOFError, OSError, ValueError):
         return False
     return answer.strip(" \t").lower() in {"y", "yes"}

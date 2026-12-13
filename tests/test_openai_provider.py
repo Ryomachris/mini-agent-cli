@@ -9,9 +9,10 @@ import httpx2
 import pytest
 from openai import OpenAI
 
-from mini_agent_cli.agent import Agent, AgentStopReason
+from mini_agent_cli.agent import Agent, AgentSession, AgentStopReason
 from mini_agent_cli.config import Config
 from mini_agent_cli.llm import (
+    AgentStep,
     LLMAPIError,
     LLMAuthenticationError,
     LLMError,
@@ -534,3 +535,97 @@ def test_malformed_output_is_safe_provider_error(
     message = "".join(traceback.format_exception(caught.value))
     assert "private-payload" not in message
     assert "AttributeError" not in message and "TypeError" not in message
+
+
+def test_step_only_input_is_rejected(provider: OpenAIProvider, transport: Mock) -> None:
+    step = AgentStep(LLMResponse("Checking"), ())
+    with pytest.raises(ValueError, match="at least one message"):
+        provider.generate([step])
+    transport.assert_not_called()
+
+
+def test_stateless_session_replay_rollback_and_clear(
+    provider: OpenAIProvider, transport: Mock, tmp_path: Path
+) -> None:
+    (tmp_path / "README.md").write_text("Run pytest.", encoding="utf-8")
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    executor = ToolExecutor(registry, approval_handler=lambda _: True)
+    tools = [t for t in registry.list_tools() if t["name"] in {"read", "write"}]
+
+    turn1_step: list[dict[str, object]] = [
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "encrypted_content": "opaque",
+        },
+        function_call("read", '{"path": "README.md"}', "call_1"),
+    ]
+    turn2_write = function_call(
+        "write", '{"path": "notes.txt", "content": "saved"}', "call_2"
+    )
+    turn3_read = function_call("read", '{"path": "notes.txt"}', "call_2")
+
+    transport.side_effect = [
+        completed(*turn1_step),
+        text_response("completed", "Run pytest."),
+        completed(turn2_write),
+        httpx2.Response(500, json={"error": {"message": "boom"}}),
+        completed(turn3_read),
+        text_response("completed", "Saved note."),
+        text_response("completed", "Fresh answer."),
+    ]
+
+    session = AgentSession(
+        provider,
+        tools=tools,
+        executor=executor,
+        max_requests=3,
+        system_message="Be concise.",
+    )
+
+    first = session.send("How to test?")
+    assert first.stop_reason is AgentStopReason.COMPLETED
+    assert first.answer == "Run pytest."
+
+    failed = session.send("Write a note.")
+    assert failed.stop_reason is AgentStopReason.PROVIDER_ERROR
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "saved"
+
+    third = session.send("Read the note.")
+    assert third.stop_reason is AgentStopReason.COMPLETED
+    assert third.answer == "Saved note."
+
+    session.clear()
+    fourth = session.send("Fresh start.")
+    assert fourth.stop_reason is AgentStopReason.COMPLETED
+    assert fourth.answer == "Fresh answer."
+
+    bodies = [json.loads(c.args[0].content) for c in transport.call_args_list]
+    system_item = {"role": "system", "content": "Be concise."}
+    turn1_user = {"role": "user", "content": "How to test?"}
+    turn1_assistant = {"role": "assistant", "content": "Run pytest."}
+
+    # Request index 4 is the start of Turn 3: must exclude failed Turn 2 completely.
+    turn3_initial = bodies[4]["input"]
+    assert turn3_initial[:4] == [system_item, turn1_user, *turn1_step]
+    assert turn3_initial[4]["type"] == "function_call_output"
+    assert turn3_initial[4]["call_id"] == "call_1"
+    assert turn3_initial[5:] == [
+        turn1_assistant,
+        {"role": "user", "content": "Read the note."},
+    ]
+
+    # Request index 5 is step 2 of Turn 3: replays Turn 1 + Turn 3 step in order.
+    turn3_followup = bodies[5]["input"]
+    assert turn3_followup[:-2] == turn3_initial
+    assert turn3_followup[-2] == turn3_read
+    assert turn3_followup[-1]["type"] == "function_call_output"
+    assert turn3_followup[-1]["call_id"] == "call_2"
+    assert json.loads(turn3_followup[-1]["output"])["result"]["content"] == "saved"
+
+    # Request index 6 is after clear(): keeps only system message + new user prompt.
+    assert bodies[6]["input"] == [
+        system_item,
+        {"role": "user", "content": "Fresh start."},
+    ]

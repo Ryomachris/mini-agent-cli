@@ -1,6 +1,7 @@
-"""Terminal presentation for chat and single agent tasks."""
+"""Terminal presentation for chat, interactive agent sessions and single tasks."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from unicodedata import category
 
@@ -9,6 +10,7 @@ from rich.text import Text
 
 from .agent import AgentResult, AgentStopReason
 from .permissions import PermissionRequest
+from .tool_executor import ToolExecutionOutcome
 from .tools import ExecuteResult
 
 console = Console()
@@ -63,6 +65,20 @@ def _review_value(value: object) -> str:
     )
 
 
+def show_agent_chat_start(workspace_root: Path) -> None:
+    errors.print(
+        Text(
+            f"mini-agent chat --tools\n"
+            f"Workspace: {_review_value(str(workspace_root))}\n"
+            "Ordinary workspace files may be read automatically.\n"
+            "File contents and command output stay in session history until /clear.\n"
+            "Writes, edits and commands require approval.\n"
+            "Approved commands are NOT sandboxed."
+        ),
+        soft_wrap=True,
+    )
+
+
 def show_run_start(workspace_root: Path) -> None:
     errors.print(
         Text(
@@ -106,12 +122,71 @@ def show_approval_prompt() -> None:
     errors.print(Text("Approve this action? [y/N] "), end="", soft_wrap=True)
 
 
-def show_run_answer(answer: str) -> None:
-    safe = "".join(
+def _sanitize_answer_text(text: str) -> str:
+    return "".join(
         ascii(char)[1:-1] if category(char) in {"Cf", "Cs"} else char
-        for char in sanitize_terminal_text(answer)
+        for char in sanitize_terminal_text(text)
     )
-    console.print(Text(safe), soft_wrap=True)
+
+
+def show_agent_reply(text: str) -> None:
+    console.print("[bold]Assistant>[/bold]")
+    console.print(Text(_sanitize_answer_text(text)), soft_wrap=True)
+
+
+def show_run_answer(answer: str) -> None:
+    console.print(Text(_sanitize_answer_text(answer)), soft_wrap=True)
+
+
+def _format_outcome_lines(
+    outcomes: Sequence[ToolExecutionOutcome], *, indent: str = "    "
+) -> list[str]:
+    lines: list[str] = []
+    for index, outcome in enumerate(outcomes, start=1):
+        line = f"{indent}{index}. {outcome.name}  {outcome.status.value}"
+        command = outcome.result
+        if isinstance(command, ExecuteResult) and command.exit_code is not None:
+            line += f" (exit {command.exit_code})"
+        lines.append(line)
+    return lines
+
+
+def show_turn_outcomes(outcomes: Sequence[ToolExecutionOutcome]) -> None:
+    if not outcomes:
+        return
+    lines = [f"Tools ({len(outcomes)}):", *_format_outcome_lines(outcomes, indent="  ")]
+    errors.print(Text(sanitize_terminal_text("\n".join(lines))), soft_wrap=True)
+
+
+def show_incomplete_turn(result: AgentResult) -> None:
+    lines = [
+        "Turn summary",
+        f"  Requests: {result.request_count}",
+        f"  Tools: {len(result.outcomes)}",
+        *_format_outcome_lines(result.outcomes),
+        f"  Stop: {result.stop_reason.value}",
+    ]
+    errors.print(Text(sanitize_terminal_text("\n".join(lines))), soft_wrap=True)
+    show_error(result.error or "Maximum model request limit reached.")
+    errors.print(
+        Text(
+            "Turn not saved to conversation history. "
+            "Earlier filesystem changes may persist."
+        ),
+        soft_wrap=True,
+    )
+
+
+def show_turn_aborted(message: str, outcomes: Sequence[ToolExecutionOutcome]) -> None:
+    show_turn_outcomes(outcomes)
+    show_error(message)
+    errors.print(
+        Text(
+            "Turn not saved to conversation history. "
+            "Earlier filesystem changes may persist."
+        ),
+        soft_wrap=True,
+    )
 
 
 def show_run_summary(result: AgentResult) -> None:
@@ -119,14 +194,9 @@ def show_run_summary(result: AgentResult) -> None:
         "Summary",
         f"  Requests: {result.request_count}",
         f"  Tools: {len(result.outcomes)}",
+        *_format_outcome_lines(result.outcomes),
+        f"  Stop: {result.stop_reason.value}",
     ]
-    for index, outcome in enumerate(result.outcomes, start=1):
-        line = f"    {index}. {outcome.name}  {outcome.status.value}"
-        command = outcome.result
-        if isinstance(command, ExecuteResult) and command.exit_code is not None:
-            line += f" (exit {command.exit_code})"
-        lines.append(line)
-    lines.append(f"  Stop: {result.stop_reason.value}")
     errors.print(Text(sanitize_terminal_text("\n".join(lines))), soft_wrap=True)
     if result.stop_reason is not AgentStopReason.COMPLETED:
         show_error(result.error or "Maximum model request limit reached.")
