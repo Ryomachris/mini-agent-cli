@@ -50,6 +50,7 @@ put a few words before it. Ctrl+C or end of input also ends the session.
 - `src/mini_agent_cli/rendering.py` displays replies as plain text and escapes
   terminal controls.
 - `src/mini_agent_cli/conversation.py` manages in-memory message history.
+- `src/mini_agent_cli/agent.py` runs one bounded task with permission checks.
 - `src/mini_agent_cli/config.py` loads and validates model settings on demand.
 - `src/mini_agent_cli/llm.py` defines messages, responses, provider errors and
   the `LLMProvider` protocol.
@@ -221,7 +222,7 @@ retains the original schema and validates the first item separately.
 ## Authorizing a tool call
 
 Pass one untrusted `ToolCall` to `ToolExecutor.execute()` from Python. The
-provider and interactive chat never dispatch calls or submit results.
+provider never executes tools. Interactive chat stays text-only.
 
 | Request | Default decision |
 | --- | --- |
@@ -281,6 +282,89 @@ without a result and are never retried.
 outside the workspace, including secrets. Review the complete command and its
 arguments. Direct calls to `ToolRegistry.invoke()` and `WorkspaceTools` bypass
 the policy and remain for trusted callers only.
+
+## Running a bounded agent task
+
+Use `Agent.run()` from Python to let a model request tools and continue with
+their results. This offline example uses a fake provider and a temporary
+workspace. It offers only `read` and needs no model configuration.
+
+```python
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from mini_agent_cli.agent import Agent
+from mini_agent_cli.llm import AgentStep, LLMResponse, Message, ToolCall
+from mini_agent_cli.tool_executor import ToolExecutor
+from mini_agent_cli.tool_registry import ToolRegistry
+from mini_agent_cli.tool_types import ToolDefinition
+from mini_agent_cli.tools import WorkspaceTools
+
+
+class FakeProvider:
+    def generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolDefinition],
+        steps: Sequence[AgentStep],
+    ) -> LLMResponse:
+        if not steps:
+            call = ToolCall("r1", "read", {"path": "README.md"})
+            return LLMResponse("Checking the README.", (call,))
+
+        output = steps[-1].outputs[0]
+        data = json.loads(output.output)
+        if data["status"] != "executed":
+            return LLMResponse("I could not read the README.")
+        return LLMResponse(data["result"]["content"])
+
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "README.md").write_text("Run uv run pytest.", encoding="utf-8")
+    registry = ToolRegistry(WorkspaceTools(root))
+    agent = Agent(
+        FakeProvider(),
+        tools=[t for t in registry.list_tools() if t["name"] == "read"],
+        executor=ToolExecutor(registry),
+        max_requests=3,
+    )
+    result = agent.run("How do I run tests?")
+    print(result.answer)  # Run uv run pytest.
+    print(result.stop_reason.value, result.request_count)  # completed 2
+    print(result.outcomes[0].status.value)  # executed
+```
+
+Each run starts with fresh history. The positive request limit defaults to
+five and counts the first request and failed attempts. Only nonblank text
+without calls completes the task. If the last response requests tools, the
+agent stops with `max_requests` before executing that batch.
+
+Before dispatch, the agent checks the entire batch for unadvertised names,
+blank IDs and IDs repeated anywhere in this run. It passes accepted calls to
+`ToolExecutor.execute()` in order. Each call gets its own argument and
+permission checks. The next request includes one JSON output per call,
+including denials, invalid arguments and failures. Inspect command exit codes
+even for `executed` results. A new ID can request the same action again.
+
+`AgentProvider.generate()` receives the original messages, selected definitions
+and all previous steps. With `store=False`, `OpenAIProvider` replays each
+response's output items in order, including reasoning and intermediate text,
+then appends each `function_call_output` with its original `call_id`.
+
+Agent validation errors stop the run with `invalid_response`. Provider errors,
+including responses rejected by the adapter, yield `provider_error`. Check
+`result.outcomes` for earlier actions. **Side effects persist** even if a later
+request fails. The loop never retries or rolls back tools.
+
+**Real runs may send file contents and command output to the provider**
+on every subsequent request. Offer only necessary tools and treat their
+outputs as untrusted data. The request limit does not bound the number of
+calls per batch or the size of the history. Approval does not sandbox a
+process or prevent it from accessing files outside the workspace.
 
 ## Development
 

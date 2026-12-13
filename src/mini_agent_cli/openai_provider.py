@@ -3,13 +3,15 @@
 import json
 from collections.abc import Sequence
 from copy import deepcopy
-from typing import Never
+from typing import Never, cast
 
 import openai
 from openai.types.responses import FunctionToolParam, Response, ResponseInputParam
+from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from .config import Config
 from .llm import (
+    AgentStep,
     LLMAPIError,
     LLMAuthenticationError,
     LLMResponse,
@@ -98,6 +100,7 @@ class OpenAIProvider:
         messages: Sequence[Message],
         *,
         tools: Sequence[ToolDefinition] | None = None,
+        steps: Sequence[AgentStep] = (),
     ) -> LLMResponse:
         if not messages or any(not message.content.strip() for message in messages):
             raise ValueError("Provide at least one message and use nonblank content.")
@@ -105,6 +108,18 @@ class OpenAIProvider:
         request_input: ResponseInputParam = [
             {"role": message.role, "content": message.content} for message in messages
         ]
+        for step in steps:
+            # Replay our SDK output snapshots in order, including reasoning and phase.
+            for item in step.response.provider_items:
+                request_input.append(cast(ResponseInputItemParam, item))
+            for output in step.outputs:
+                request_input.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": output.call_id,
+                        "output": output.output,
+                    }
+                )
         functions = [_to_function_tool(tool) for tool in tools or ()]
         advertised_names = {function["name"] for function in functions}
         try:
@@ -134,10 +149,23 @@ class OpenAIProvider:
         except openai.APIError:
             raise LLMAPIError("The LLM request failed.") from None
 
-        if response.status != "completed":
-            raise LLMAPIError("The LLM response did not complete.")
-        text = response.output_text
+        # The SDK can return partially populated models even after HTTP 200.
+        # Its output_text accessor traverses message content and joins text blocks.
+        try:
+            if response.status != "completed":
+                raise LLMAPIError("The LLM response did not complete.")
+            text = response.output_text
+        except (AttributeError, TypeError):
+            raise LLMAPIError("The LLM response was malformed.") from None
         calls = _parse_tool_calls(response, advertised_names)
         if not text.strip() and not calls:
             raise LLMAPIError("The LLM response did not contain usable text.")
-        return LLMResponse(text=text, tool_calls=calls)
+        items = (
+            tuple(
+                item.model_dump(mode="json", by_alias=True, exclude_unset=True)
+                for item in response.output
+            )
+            if calls
+            else ()
+        )
+        return LLMResponse(text=text, tool_calls=calls, provider_items=items)

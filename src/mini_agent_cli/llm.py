@@ -1,7 +1,7 @@
 """Provider-independent model generation contract."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
 from .tool_types import ToolDefinition
@@ -28,6 +28,24 @@ class ToolCall:
 class LLMResponse:
     text: str
     tool_calls: tuple[ToolCall, ...] = ()
+    # Opaque replay data owned by the provider that produced this response.
+    provider_items: tuple[dict[str, object], ...] = field(
+        default=(), repr=False, compare=False
+    )
+
+
+@dataclass(frozen=True)
+class ToolOutput:
+    """A JSON string correlated with one model request for a tool."""
+
+    call_id: str
+    output: str
+
+
+@dataclass(frozen=True)
+class AgentStep:
+    response: LLMResponse
+    outputs: tuple[ToolOutput, ...]
 
 
 class LLMError(Exception):
@@ -54,4 +72,16 @@ class LLMProvider(Protocol):
         tools: Sequence[ToolDefinition] | None = None,
     ) -> LLMResponse:
         """Generate text or tool requests synchronously without running tools."""
+        ...
+
+
+class AgentProvider(Protocol):
+    def generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolDefinition],
+        steps: Sequence[AgentStep],
+    ) -> LLMResponse:
+        """Continue the original task using all completed steps in order."""
         ...
