@@ -9,6 +9,7 @@ import httpx2
 import pytest
 from openai import OpenAI
 
+from mini_agent_cli.agent import Agent, AgentStopReason
 from mini_agent_cli.config import Config
 from mini_agent_cli.llm import (
     LLMAPIError,
@@ -21,6 +22,7 @@ from mini_agent_cli.llm import (
     ToolCall,
 )
 from mini_agent_cli.openai_provider import OpenAIProvider
+from mini_agent_cli.tool_executor import ExecutionStatus, ToolExecutor
 from mini_agent_cli.tool_registry import ToolRegistry
 from mini_agent_cli.tool_types import ToolDefinition
 from mini_agent_cli.tools import WorkspaceTools
@@ -39,7 +41,9 @@ def transport() -> Mock:
 
 
 @pytest.fixture
-def provider(transport: Mock, monkeypatch: pytest.MonkeyPatch) -> Iterator[LLMProvider]:
+def provider(
+    transport: Mock, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[OpenAIProvider]:
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_CUSTOM_HEADERS"):
         monkeypatch.delenv(name, raising=False)
     with OpenAI(
@@ -399,3 +403,134 @@ def test_no_text_or_calls(
     transport.return_value = completed()
     with pytest.raises(LLMAPIError, match="usable text"):
         provider.generate(MESSAGES, tools=definitions)
+
+
+@pytest.mark.parametrize("multiple_rounds", [False, True])
+def test_stateless_agent_replay(
+    provider: OpenAIProvider, transport: Mock, tmp_path: Path, multiple_rounds: bool
+) -> None:
+    (tmp_path / "README.md").write_text("Run pytest.", encoding="utf-8")
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    executor = Mock(wraps=ToolExecutor(registry))
+    first: list[dict[str, object]] = [
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "encrypted_content": "opaque",
+        },
+        function_call(arguments='{"path": "README.md"}'),
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Checking", "annotations": []}],
+        },
+    ]
+    second = [
+        function_call(arguments='{"path":"missing"}', call_id="call_2"),
+        function_call(arguments='{"path":".env"}', call_id="call_3"),
+    ]
+    responses = [completed(*first)]
+    if multiple_rounds:
+        responses.append(completed(*second))
+    transport.side_effect = [*responses, text_response("completed", "Run pytest.")]
+    agent = Agent(provider, tools=registry.list_tools()[:1], executor=executor)
+    result = agent.run("How to test?")
+    assert result.stop_reason is AgentStopReason.COMPLETED
+    assert result.answer == "Run pytest."
+    assert result.request_count == transport.call_count == len(responses) + 1
+    assert (
+        executor.execute.call_count
+        == len(result.outcomes)
+        == (3 if multiple_rounds else 1)
+    )
+
+    bodies = [json.loads(c.args[0].content) for c in transport.call_args_list]
+    original = [{"role": "user", "content": "How to test?"}]
+    assert bodies[0]["input"] == original
+    assert [t["name"] for t in bodies[0]["tools"]] == ["read"]
+    for body in bodies:
+        assert body["tools"] == bodies[0]["tools"]
+        assert body["store"] is False and body["stream"] is False
+        assert "previous_response_id" not in body
+    history = bodies[1]["input"]
+    assert history[:-1] == original + first
+    output = history[-1]
+    assert output["type"] == "function_call_output" and output["call_id"] == "call_1"
+    assert json.loads(output["output"])["result"]["content"] == "Run pytest."
+    if multiple_rounds:
+        final = bodies[2]["input"]
+        assert final[:-2] == history + second
+        for item, call_id, status in zip(
+            final[-2:], ["call_2", "call_3"], ["failed", "denied"], strict=True
+        ):
+            assert item["type"] == "function_call_output"
+            assert item["call_id"] == call_id
+            assert json.loads(item["output"])["status"] == status
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"output": None},
+        {"output": [{"type": "message", "role": "assistant"}]},
+        {
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": 42}],
+                }
+            ]
+        },
+        {"output": [None]},
+    ],
+    ids=[
+        "missing-output",
+        "null-output",
+        "missing-content",
+        "invalid-text",
+        "null-item",
+    ],
+)
+def test_malformed_followup_preserves_write(
+    provider: OpenAIProvider, transport: Mock, tmp_path: Path, fields: dict[str, object]
+) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    executor = Mock(wraps=ToolExecutor(registry, approval_handler=lambda _: True))
+    tools = [tool for tool in registry.list_tools() if tool["name"] == "write"]
+    arguments: dict[str, object] = {"path": "notes.txt", "content": "saved"}
+    transport.side_effect = [
+        completed(function_call("write", json.dumps(arguments))),
+        httpx2.Response(
+            200, json={"status": "completed", "id": "private-payload", **fields}
+        ),
+    ]
+
+    result = Agent(provider, tools=tools, executor=executor).run("Write a note.")
+
+    assert result.stop_reason is AgentStopReason.PROVIDER_ERROR
+    assert result.request_count == transport.call_count == 2
+    assert result.answer is None and result.error
+    assert "private-payload" not in repr(result)
+    executor.execute.assert_called_once_with(ToolCall("call_1", "write", arguments))
+    (outcome,) = result.outcomes
+    assert outcome.call_id == "call_1" and outcome.status is ExecutionStatus.EXECUTED
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "saved"
+
+
+def test_malformed_output_is_safe_provider_error(
+    provider: LLMProvider, transport: Mock
+) -> None:
+    transport.return_value = httpx2.Response(
+        200, json={"status": "completed", "output": ["private-payload"]}
+    )
+    with pytest.raises(LLMAPIError, match="malformed") as caught:
+        provider.generate(MESSAGES)
+    message = "".join(traceback.format_exception(caught.value))
+    assert "private-payload" not in message
+    assert "AttributeError" not in message and "TypeError" not in message
