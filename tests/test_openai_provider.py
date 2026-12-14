@@ -20,6 +20,7 @@ from mini_agent_cli.llm import (
     LLMResponse,
     LLMTimeoutError,
     Message,
+    TokenUsage,
     ToolCall,
 )
 from mini_agent_cli.openai_provider import OpenAIProvider
@@ -71,7 +72,7 @@ def test_client_uses_validated_settings(
         )
 
 
-def text_response(status: str, text: str) -> httpx2.Response:
+def text_response(status: str, text: str, **fields: object) -> httpx2.Response:
     return httpx2.Response(
         200,
         json={
@@ -83,6 +84,7 @@ def text_response(status: str, text: str) -> httpx2.Response:
                     "content": [{"type": "output_text", "text": text}],
                 }
             ],
+            **fields,
         },
     )
 
@@ -101,6 +103,27 @@ def test_generate(provider: LLMProvider, transport: Mock) -> None:
         "stream": False,
         "store": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (
+            {"input_tokens": 23, "output_tokens": 5, "total_tokens": 28},
+            TokenUsage(23, 5),
+        ),
+        ({"input_tokens": 0, "output_tokens": 0}, TokenUsage(0, 0)),
+        ({"input_tokens": 23}, None),
+        ({"input_tokens": True, "output_tokens": 5}, None),
+        ({"input_tokens": -1, "output_tokens": 5}, None),
+        (None, None),
+    ],
+)
+def test_generate_with_optional_usage(
+    provider: LLMProvider, transport: Mock, usage: object, expected: TokenUsage | None
+) -> None:
+    transport.return_value = text_response("completed", "Ready.", usage=usage)
+    assert provider.generate(MESSAGES) == LLMResponse("Ready.", usage=expected)
 
 
 @pytest.mark.parametrize("messages", [[], [*MESSAGES, Message("user", " ")]])
@@ -207,7 +230,15 @@ def test_advertised_tools(
     definitions: list[ToolDefinition],
     read_only: bool,
 ) -> None:
-    offered = definitions[:1] if read_only else definitions
+    offered = (
+        [
+            tool
+            for tool in definitions
+            if tool["name"] in {"read", "list_dir", "glob", "grep"}
+        ]
+        if read_only
+        else definitions
+    )
     original = deepcopy(offered)
     transport.return_value = text_response("completed", "Hello")
     assert provider.generate(MESSAGES, tools=offered) == LLMResponse("Hello")
@@ -235,6 +266,9 @@ def test_advertised_tools(
         ("read", {"path": "README.md"}),
         ("execute", {"argv": ["python", "--version"]}),
         ("write", {"path": "notes.txt", "content": "Hello"}),
+        ("list_dir", {"path": "."}),
+        ("glob", {"pattern": "**/*.txt"}),
+        ("grep", {"query": "def main"}),
     ],
 )
 def test_request_only(
@@ -250,13 +284,19 @@ def test_request_only(
     with (
         patch.object(ToolRegistry, "invoke") as invoke,
         patch.object(WorkspaceTools, "execute") as execute,
+        patch.object(WorkspaceTools, "list_dir") as list_dir,
+        patch.object(WorkspaceTools, "glob") as glob,
+        patch.object(WorkspaceTools, "grep") as grep,
         patch.object(Path, "open") as open_file,
-        patch("subprocess.run") as run,
+        patch("mini_agent_cli.tools.run_bounded") as run,
     ):
         result = provider.generate(MESSAGES, tools=offered)
     assert result == LLMResponse("", (ToolCall("call_1", name, arguments),))
     invoke.assert_not_called()
     execute.assert_not_called()
+    list_dir.assert_not_called()
+    glob.assert_not_called()
+    grep.assert_not_called()
     open_file.assert_not_called()
     run.assert_not_called()
     assert list(tmp_path.iterdir()) == []
@@ -629,3 +669,267 @@ def test_stateless_session_replay_rollback_and_clear(
         system_item,
         {"role": "user", "content": "Fresh start."},
     ]
+
+
+def sse_response(*events: dict[str, object] | str) -> httpx2.Response:
+    chunks: list[str] = []
+    for event in events:
+        if isinstance(event, str):
+            chunks.append(event)
+        else:
+            event_type = event.get("type")
+            if isinstance(event_type, str):
+                chunks.append(f"event: {event_type}\n")
+            chunks.append(f"data: {json.dumps(event)}\n\n")
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(chunks).encode("utf-8"),
+    )
+
+
+def _completed_payload(
+    output: list[dict[str, object]],
+    *,
+    status: str = "completed",
+    usage: dict[str, object] | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 0,
+        "model": CONFIG.model,
+        "status": status,
+        "output": output,
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+def test_stream_text_deltas_and_usage(
+    provider: OpenAIProvider, transport: Mock
+) -> None:
+    completed_body = _completed_payload(
+        [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Hello world!"}],
+            }
+        ],
+        usage={"input_tokens": 11, "output_tokens": 4, "total_tokens": 15},
+    )
+    transport.return_value = sse_response(
+        {"type": "response.output_text.delta", "delta": "Hello "},
+        {"type": "response.output_text.delta", "delta": ""},
+        {"type": "response.output_text.delta", "delta": "world!"},
+        {"type": "response.completed", "response": completed_body},
+    )
+    deltas: list[str] = []
+
+    result = provider.generate(MESSAGES, on_text_delta=deltas.append)
+
+    assert deltas == ["Hello ", "world!"]
+    assert result == LLMResponse("Hello world!", usage=TokenUsage(11, 4))
+    request = transport.call_args.args[0]
+    assert json.loads(request.content)["stream"] is True
+    assert json.loads(request.content)["store"] is False
+
+
+def test_stream_tool_calls_preserves_replay_items(
+    provider: OpenAIProvider, transport: Mock, tmp_path: Path
+) -> None:
+    registry = ToolRegistry(WorkspaceTools(tmp_path))
+    tools = [t for t in registry.list_tools() if t["name"] == "read"]
+    call_item = function_call("read", '{"path": "README.md"}', "call_1")
+    message_item: dict[str, object] = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Checking README."}],
+    }
+    transport.return_value = sse_response(
+        {"type": "response.output_text.delta", "delta": "Checking "},
+        {"type": "response.output_text.delta", "delta": "README."},
+        {
+            "type": "response.completed",
+            "response": _completed_payload([message_item, call_item]),
+        },
+    )
+    deltas: list[str] = []
+
+    result = provider.generate(MESSAGES, tools=tools, on_text_delta=deltas.append)
+
+    assert deltas == ["Checking ", "README."]
+    assert result.text == "Checking README."
+    assert result.tool_calls == (ToolCall("call_1", "read", {"path": "README.md"}),)
+    assert len(result.provider_items) == 2
+    assert result.provider_items[1]["call_id"] == "call_1"
+
+
+def test_stream_observer_error_isolated_and_interrupt_closes_stream(
+    provider: OpenAIProvider, transport: Mock
+) -> None:
+    completed_body = _completed_payload(
+        [
+            {
+                "type": "message",
+                "id": "msg_1",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Done"}],
+            }
+        ]
+    )
+    transport.return_value = sse_response(
+        {"type": "response.output_text.delta", "delta": "Do"},
+        {"type": "response.output_text.delta", "delta": "ne"},
+        {"type": "response.completed", "response": completed_body},
+    )
+
+    def broken(_: str) -> None:
+        raise OSError("broken stdout")
+
+    assert provider.generate(MESSAGES, on_text_delta=broken) == LLMResponse("Done")
+
+    closed = False
+
+    class TrackedStream(httpx2.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            yield (
+                b"event: response.output_text.delta\n"
+                b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
+            )
+            yield (
+                b"event: response.output_text.delta\n"
+                b'data: {"type":"response.output_text.delta","delta":"!"}\n\n'
+            )
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    transport.return_value = httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=TrackedStream(),
+    )
+
+    def interrupt(_: str) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        provider.generate(MESSAGES, on_text_delta=interrupt)
+    assert closed
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [
+            {
+                "type": "response.failed",
+                "response": _completed_payload([], status="failed"),
+            }
+        ],
+        [
+            {
+                "type": "response.incomplete",
+                "response": _completed_payload([], status="incomplete"),
+            }
+        ],
+        [{"type": "error", "message": "secret-backend-error"}],
+        [{"type": "response.output_text.delta", "delta": "partial"}],
+        [
+            {
+                "type": "response.completed",
+                "response": _completed_payload(
+                    [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "ok"}],
+                        }
+                    ]
+                ),
+            },
+            {
+                "type": "response.completed",
+                "response": _completed_payload(
+                    [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "dup"}],
+                        }
+                    ]
+                ),
+            },
+        ],
+        ["event: response.output_text.delta\ndata: {invalid-json\n\n"],
+        [{"type": "response.output_text.delta", "delta": 123}],
+        [{"type": "response.completed"}],
+        [
+            {
+                "type": "response.completed",
+                "response": _completed_payload(
+                    [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "   "}],
+                        }
+                    ]
+                ),
+            }
+        ],
+        [
+            {
+                "type": "response.completed",
+                "response": _completed_payload([], status="incomplete"),
+            }
+        ],
+    ],
+)
+def test_stream_malformed_or_incomplete_events_fail(
+    provider: OpenAIProvider, transport: Mock, events: list[dict[str, object] | str]
+) -> None:
+    transport.return_value = sse_response(*events)
+    with pytest.raises(LLMAPIError) as exc_info:
+        provider.generate(MESSAGES, on_text_delta=lambda _: None)
+    assert "secret-backend-error" not in str(exc_info.value)
+
+
+def test_stream_midstream_timeout_and_connection_error(
+    provider: OpenAIProvider, transport: Mock
+) -> None:
+    class FailingStream(httpx2.SyncByteStream):
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield (
+                b"event: response.output_text.delta\n"
+                b'data: {"type":"response.output_text.delta","delta":"Hi"}\n\n'
+            )
+            raise self._exc
+
+    transport.return_value = httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=FailingStream(httpx2.ReadTimeout("timed out")),
+    )
+    with pytest.raises(LLMTimeoutError):
+        provider.generate(MESSAGES, on_text_delta=lambda _: None)
+
+    transport.return_value = httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=FailingStream(httpx2.ReadError("reset")),
+    )
+    with pytest.raises(LLMAPIError):
+        provider.generate(MESSAGES, on_text_delta=lambda _: None)

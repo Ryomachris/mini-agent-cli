@@ -27,37 +27,182 @@ Sending a message makes a live request and may incur charges.
 
 ```sh
 uv run mini-agent chat
+uv run mini-agent chat --no-stream
 uv run mini-agent chat --system "Explain Python concepts with short examples."
 uv run mini-agent chat --tools --workspace . --max-requests 5
+uv run mini-agent chat --tools --read-only
+uv run mini-agent chat --tools --resume-last
+uv run mini-agent sessions --workspace .
 ```
 
-By default, `mini-agent chat` is text-only and offers no workspace tools. Pass
-`--tools` to enable the four workspace tools (`read`, `write`, `edit` and
-`execute`) with the same [per-call approval](#run-one-agent-task) and default
-[permission policy](#authorizing-a-tool-call) as `mini-agent run`. `--workspace`
-(default `.`) and `--max-requests` (default `5`, counted per turn) require
-`--tools`.
+By default, `mini-agent chat` is text-only, offers no workspace tools, and
+streams assistant text as it arrives (pass `--no-stream` to wait for the full
+reply before printing). Pass `--tools` to enable `list_dir`, `glob`, `grep`,
+`read`, `write`, `edit` and `execute` with the same
+[per-call approval](#run-one-agent-task) and default
+[permission policy](#authorizing-a-tool-call) as `mini-agent run`, plus optional
+[session-scoped approvals](#authorizing-a-tool-call) (`[y/N/a]`) and runtime
+mode switching (`/mode`). `--workspace` (default `.`), `--max-requests`
+(default `5`, counted per turn) and `--read-only` (start with writes, edits
+and commands disabled) require `--tools`.
 
-Enter one message per line. Each request includes the optional system message
-and all completed turns in the current session. With `--tools`, completed turns
-also retain their intermediate tool calls and outputs so follow-up turns do not
-need to re-read files, which means file contents and command output continue to
-be sent to the provider until `/clear` or exit. Incomplete or interrupted turns
-are not saved to conversation history, though earlier filesystem side effects
-persist. Ctrl+C during an active `--tools` turn, including at an approval
-prompt, cancels the turn and returns to `You>`. Answer `n` to deny only the
-current call. Ctrl+C or end of input at `You>` ends the session. History
-lives in memory and is lost when you exit.
+Enter single-line messages at `You> `, or compose multi-line prompts in two
+ways: end a line with `\` to continue at `...> ` (end with `\\` to send a
+literal trailing `\`), or enter `"""` on its own line to start and finish a
+multi-line block that preserves blank lines, indentation, code blocks,
+backslashes and lines starting with `/`. Each submitted prompt is limited to
+128 KiB (UTF-8). Plain chat sends all completed turns in the current session.
+With `--tools`, retained turns also include intermediate tool calls and
+outputs, and live request and tool progress is printed to `stderr` without
+showing unapproved tool arguments. File contents and command output can be
+sent to the provider repeatedly until compaction, `/clear` or exit. Incomplete
+or interrupted turns are not saved to conversation history, though earlier
+filesystem side effects persist. Ctrl+C during an active `--tools` turn,
+including at an approval prompt, cancels the turn and returns to `You>`.
+Answer `n` to deny only the current call. Ctrl+C during multi-line input
+cancels only the current draft and returns to `You>`. Ctrl+C or end of input
+at `You>` ends the session (and end of input during multi-line entry discards
+the unclosed draft cleanly before exiting).
+
+Completed turns are saved automatically as atomic JSONL checkpoints in your
+user-local state directory outside the workspace (`%LOCALAPPDATA%\mini-agent-cli\sessions`
+on Windows, `~/Library/Application Support/mini-agent-cli/sessions` on macOS,
+or `${XDG_STATE_HOME:-~/.local/state}/mini-agent-cli/sessions` on Linux;
+override with `MINI_AGENT_DATA_DIR`). API keys and base URLs are never written
+to session files. Pass `--no-save` to disable automatic saving. Use
+`mini-agent sessions` offline (no API credentials required) to list saved
+sessions, and `--resume SESSION_ID` or `--resume-last` on `mini-agent chat` to
+continue a checkpoint. Tool sessions and plain chat sessions are strictly
+isolated, tool sessions require a matching workspace, and resumed sessions
+always start with an empty in-memory approval store so previously approved
+writes, edits or commands require fresh interactive approval.
+
+Normal user messages (excluding blank lines, slash commands and tool approval
+answers) are also recorded in local input history at
+`<state_dir>/input_history.jsonl` (using the same user-local state directory
+and `MINI_AGENT_DATA_DIR` override, written with `0o600` permissions on POSIX
+and bounded to 500 entries / 256 KiB). Pass `--no-save` to keep input history
+in memory only for the current session without writing to disk. On interactive
+POSIX terminals, single-line history is loaded into `readline` for Up/Down
+arrow recall without modifying `~/.python_history`; native Windows consoles
+retain per-session Up/Down recall, and `/history` shows recent entries on all
+platforms.
 
 | Command | Action |
 | --- | --- |
-| `/help` | Show available commands |
-| `/clear` | Clear conversation history, keeping the system message |
+| `/help` | Show available commands and input tips |
+| `/status` | Show session ID, persistence state, turns, reported tokens and (`--tools`) context budget usage |
+| `/save` | Save the current session immediately and display its ID and path |
+| `/sessions` | List recent saved sessions for the active mode (and workspace with `--tools`) |
+| `/history` | Show recent user input history |
+| `/mode` | Show or switch tool mode (`edit` or `read-only`, `--tools` only) |
+| `/permissions` | Show or clear active in-memory session approvals (`--tools` only) |
+| `/changes` | Show in-memory workspace file changes and diffs (`--tools` only; optional `path` filter) |
+| `/undo` | Undo workspace file changes from the last agent turn (`--tools` only, `edit` mode) |
+| `/compact` | Compact older completed turns locally without a model request (`--tools` only) |
+| `/clear` | Clear conversation history (keeping the system message), clear in-memory session approvals and undo checkpoints, and detach to a new session ID |
 | `/exit` | End the session |
 
-Blank lines are ignored. Lines starting with `/` after trimming whitespace are
-handled locally, including unknown commands. To ask about an absolute path,
-put a few words before it.
+Blank lines are ignored. Single-line input starting with `/` after trimming
+whitespace is handled locally, including unknown commands. To send text
+starting with `/` (such as an absolute file path), wrap it in a `"""`
+multi-line block or put a few words before it.
+
+### File changes and undo (`--tools`)
+
+In `chat --tools`, approved `write` and `edit` calls record pre-change workspace
+file snapshots strictly in memory per turn. Use `/changes` (or `/changes PATH`
+for one relative path) to review diffs accumulated during the active session,
+and `/undo` to restore modified files and delete newly created files from the
+most recent turn without altering conversation history.
+
+- **In-memory only and `--resume`:** Undo checkpoints are never written to disk;
+  `/clear` discards them, and resumed sessions (`--resume` or `--resume-last`)
+  always start with zero undo checkpoints.
+- **Incomplete or interrupted turns:** File writes and edits applied before a
+  turn stops early or is interrupted with Ctrl+C still create an in-memory
+  checkpoint so `/undo` can roll back that incomplete turn.
+- **Conflict detection:** Before applying `/undo`, each target file is checked
+  against its expected post-turn state; if the file was modified externally (or
+  a symlink/non-regular file is encountered), `/undo` refuses to overwrite it
+  and reports the conflicted paths.
+- **Read-only mode:** `/changes` stays available in `read-only` mode, while
+  `/undo` is blocked until you switch back with `/mode edit`.
+- **Command side effects:** Approved `execute` commands are not included in
+  file diffs and cannot be automatically undone; `/changes` and `/undo` warn
+  when commands ran during those turns.
+
+## Agent budgets and usage
+
+```sh
+uv run mini-agent chat --tools --max-requests 8 --max-tool-calls 12 --max-context-bytes 262144
+uv run mini-agent run "Explain the CLI" --max-tool-calls 6
+```
+
+Limits apply independently to each `run` task and each `chat --tools` turn.
+Plain chat does not accept these options.
+
+| Option | Default | Behavior |
+| --- | ---: | --- |
+| `--max-requests` | 5 | Counts attempted model calls. A tool batch on the last request is skipped. |
+| `--max-tool-calls` | 20 | Counts all submitted calls, including denied and failed calls. An over-budget batch is skipped in full. |
+| `--max-context-bytes` | 262144 | Checks local UTF-8 JSON size before each model request. |
+
+The local size includes messages, tool definitions, tool calls and outputs,
+and provider replay data. The provider's wire format and model token limits
+can differ. When history no longer fits, the agent keeps system instructions,
+the current turn and the most recent complete turns that fit. It may add
+short excerpts from older messages as an assistant summary. This local
+operation makes no model request. Older decisions and tool details may be
+lost. Re-read files when necessary. A successful turn commits the shortened
+history. An unsuccessful turn leaves the previous history intact.
+
+If the current turn and required instructions and tools alone exceed the
+budget, the agent stops before sending another request. Earlier tool effects
+persist. Narrow the task or increase the budget. Request summaries on stderr
+show input and output tokens summed over responses that reported valid
+counts. Missing counts are excluded, so the figures may be partial.
+
+## Workspace instructions and search
+
+Both `run` and `chat --tools` start with coding instructions and automatically
+include the workspace root's `AGENTS.md` in the system message sent to the
+provider. Review this file before using a workspace. Nested files are not
+loaded automatically. Missing guidance is optional. Unreadable files, links,
+non-regular files, invalid UTF-8 and files over 32 KiB produce a diagnostic
+and the session continues without that guidance. Explicit `chat --system`
+instructions take priority over project guidance. Neither can grant approval.
+`/clear` keeps the startup instructions. Restart to reload them.
+
+The model can explore the workspace without command approval. For example,
+try `uv run mini-agent run "Find the Python files defining ToolRegistry"`.
+The equivalent Python tool calls work offline.
+
+```python
+from mini_agent_cli.tools import WorkspaceTools
+
+tools = WorkspaceTools(".")
+print(tools.list_dir(".").entries)
+print(tools.glob("src/**/*.py").entries)
+print(tools.grep("class ToolRegistry", "**/*.py").matches)
+```
+
+- `list_dir` lists immediate children. Directories end in `/`.
+- `glob` returns files. Patterns are workspace-relative and case-sensitive.
+  Use `*`, `?` and character classes within names, and `**` for zero or more
+  path components. Patterns allow up to 1,024 characters and 64 components.
+- `grep` searches for a case-sensitive, single-line literal up to 1,024
+  characters. The optional pattern defaults to `**/*`. Each matching line
+  yields a relative path, one-based line number and up to 300 characters.
+  It skips linked files, files over 256 KiB, invalid UTF-8 and NUL-containing
+  files. Each search reads at most 8 MiB.
+
+Discovery skips symlinks, junctions, sensitive names, `.git`, `.venv`,
+`node_modules`, `__pycache__`, `.pytest_cache`, `.ruff_cache`, `.mypy_cache`
+and `.uv-cache`. It does not interpret `.gitignore`. Results are sorted and
+limited to 100 entries or matches. Each scan visits up to 10,000 directory
+entries. Check `truncated` for result, scan or total read limits, and narrow
+the pattern if necessary. Search results can be sent to the provider.
 
 ## Run one agent task
 
@@ -66,13 +211,16 @@ starts with fresh history and can make multiple billable model requests.
 
 ```sh
 uv run mini-agent run "Summarize README.md"
+uv run mini-agent run "Inspect the repository" --read-only
 uv run mini-agent run "Create notes.txt with a short project overview" --workspace .
 uv run mini-agent run "Explain the test instructions" --max-requests 10
 uv run mini-agent run "Read README.md and summarize it" --workspace . --max-requests 5
 ```
 
 Provide a nonblank task and an existing workspace directory (default current
-directory). The positive request limit defaults to five, including the first
+directory). Pass `--read-only` to offer only read and search tools (`read`,
+`list_dir`, `glob`, `grep`) and deny `write`, `edit` and `execute` in policy.
+The positive request limit defaults to five, including the first
 request and failed attempts. A final batch of tool calls at the limit is
 skipped. One request can contain several calls.
 
@@ -82,14 +230,24 @@ identify every secret. File contents and command output may be sent to the
 provider repeatedly. **Approved commands are not sandboxed** and can access
 environment variables and files outside the workspace.
 
+Write and edit reviews include a unified diff when available. The preview
+accepts up to 32 KiB and 400 lines per side and stops at 80 diff records
+or 6,000 characters before terminal escaping. A missing or truncated preview
+does not change authorization. The file can change after preview.
+
 Review each proposed write, edit or command separately. Check the call ID,
 workspace, resolved file target, full text or individual command arguments
-and any defaults. Quoted values escape controls and backslashes. At
-`Approve this action? [y/N]`, type `y` or `yes` and press Enter to approve
-only that call. Case and surrounding spaces or tabs are ignored. Other answers,
+and any defaults. Quoted values escape controls and backslashes. In `run`,
+at `Approve this action? [y/N]`, type `y` or `yes` and press Enter to approve
+only that call. In `chat --tools`, eligible calls show the exact session
+scope and prompt `Approve this action? [y/N/a]`: answer `y` / `yes` for one
+call, or `a` / `always` to also remember that exact scope in memory for the
+rest of the session (`write` or `edit` on non-sensitive workspace files, or
+`execute` with the exact same `argv` list; sensitive targets always prompt
+with `[y/N]` only). Case and surrounding spaces or tabs are ignored. Other answers,
 blank input, Ctrl+C during approval, EOF and failed prompts deny the call.
 Both stdin and stderr must be interactive. Redirecting either denies review
-without printing the proposed arguments. Piping `yes` cannot grant approval.
+without printing the proposed arguments. Piping `yes` or `a` cannot grant approval.
 Automatic reads and policy denials do not prompt.
 
 Wait for each prompt before typing. After displaying the review, the CLI
@@ -99,13 +257,16 @@ input. Unsupported terminals, failed input checks and incomplete lines deny
 approval. Do not paste multiple answers. A terminal may still deliver pasted
 text after the queue has been cleared.
 
-Only the final answer goes to stdout. Warnings, reviews, errors and the
-ordered tool summary go to stderr. Redirect stdout to save just the answer.
+Only the final answer goes to stdout (buffered until the final response is
+validated so intermediate text and failed requests never pollute redirected
+output). Warnings, live request and tool progress, reviews, errors and the
+ordered tool summary go to stderr. Progress lines omit unapproved tool arguments
+and tool output payloads. Redirect stdout to save just the answer.
 
 | Exit | Meaning |
 | --- | --- |
 | 0 | `completed` with a final answer, even if a tool failed or was denied |
-| 1 | Configuration or runtime failure, `max_requests`, `invalid_response` or `provider_error` |
+| 1 | Configuration or runtime failure, `max_requests`, `max_tool_calls`, `context_limit`, `invalid_response` or `provider_error` |
 | 2 | Invalid command arguments |
 | 130 | Task interrupted outside approval during execution |
 
@@ -118,12 +279,24 @@ the summary may be unavailable.
 
 - `src/mini_agent_cli/cli.py` defines the Typer application.
 - `src/mini_agent_cli/repl.py` reads input and handles local commands.
+- `src/mini_agent_cli/repl_input.py` handles multi-line prompt reading,
+  persistent input history and optional POSIX `readline` integration.
 - `src/mini_agent_cli/approval.py` asks for one terminal decision per review.
+- `src/mini_agent_cli/diff.py` previews proposed writes and edits.
+- `src/mini_agent_cli/instructions.py` builds the CLI coding prompt.
+- `src/mini_agent_cli/search.py` implements directory, file and text searches.
+- `src/mini_agent_cli/file_reads.py` checks and bounds reads for these features.
 - `src/mini_agent_cli/terminal_input.py` clears queued input and reads approval
   lines directly from the terminal.
 - `src/mini_agent_cli/rendering.py` displays replies, reviews and summaries
   and escapes terminal controls.
 - `src/mini_agent_cli/conversation.py` manages in-memory message history.
+- `src/mini_agent_cli/checkpoints.py` tracks in-memory workspace file snapshots
+  and diffs for `/changes` and `/undo`.
+- `src/mini_agent_cli/sessions.py` persists and validates local session checkpoints.
+- `src/mini_agent_cli/context.py` measures and compacts tool-session history.
+- `src/mini_agent_cli/read_page.py` paginates UTF-8 text.
+- `src/mini_agent_cli/command_capture.py` bounds command output.
 - `src/mini_agent_cli/agent.py` runs bounded single-turn tasks and multi-turn
   agent sessions with permission checks.
 - `src/mini_agent_cli/config.py` loads and validates model settings on demand.
@@ -196,7 +369,28 @@ result = tools.execute([sys.executable, "-c", "print('ok')"], timeout=5)
 print(result.exit_code, result.stdout.strip())
 ```
 
-Limitations:
+### Reading large files and command output
+
+`read` returns up to 200 lines by default and at most 32 KiB of UTF-8 per
+page. Set `limit` from 1 to 1,000. The zero-based `offset` counts lines and
+`column` counts Unicode characters within the first line. Both default to 0.
+Use both continuation values to resume inside a long line.
+
+```python
+page = tools.read("README.md")
+while page.ok:
+    print(page.content, end="")
+    if page.next_offset is None or page.next_column is None:
+        break
+    page = tools.read("README.md", offset=page.next_offset, column=page.next_column)
+```
+
+`execute` retains up to 32 KiB each of stdout and stderr. Check
+`stdout_truncated` and `stderr_truncated` before interpreting results.
+Timeouts retain available output and stop the direct child. Descendants can
+continue running.
+
+### Limitations
 
 - Tools are synchronous. `mini-agent run` and `mini-agent chat --tools` route
   calls through the executor.
@@ -209,7 +403,7 @@ Limitations:
 
 ## Tool registry
 
-Trusted Python callers can discover the four tools and invoke them by name.
+Trusted Python callers can discover the workspace tools and invoke them by name.
 From the repository root, this example lists the definitions and reads this file.
 
 ```python
@@ -304,14 +498,28 @@ text-only.
 | Request | Default decision |
 | --- | --- |
 | Ordinary workspace read | ALLOW |
+| Workspace discovery and text search | ALLOW |
 | Sensitive read, unsafe file path or unknown tool | DENY |
-| Valid write, edit or command | ASK |
+| Mutating tool (`write`, `edit`, `execute`) in `read-only` mode | DENY |
+| Matching session-approved rule in `chat --tools` (`edit` mode) | ALLOW |
+| Valid write, edit or command without matching session rule | ASK |
 
 The executor checks arguments and workspace boundaries before review. The
 default policy checks both the requested and resolved file names for reads.
 It blocks `.env`, `.env.*`, `id_rsa`, `id_ed25519` and `*.key` case-insensitively.
 This small list cannot identify every secret or hard link. Writes and edits
-to sensitive names still require review.
+to sensitive names still require per-call review (`[y/N]` only) and are never
+eligible for session-scoped approval.
+
+In `chat --tools`, session-scoped approvals are stored strictly in memory
+(`SessionApprovalStore` cannot be serialized and is never written to
+`sessions/*.jsonl` or `input_history.jsonl`). Answering `a` / `always` grants
+session scope only for `write` on non-sensitive workspace files, `edit` on
+non-sensitive workspace files, or `execute` with an **exact `argv` match**
+(no wildcards or prefix matching). Session approvals are cleared automatically
+by `/permissions clear`, `/mode read-only`, `/clear`, or exiting, and `--resume`
+always starts with an empty approval store. Switching `/mode read-only` in
+`chat --tools` also hides mutating tools from the model on subsequent turns.
 
 This offline example reads the README and declines a proposed write.
 
@@ -439,9 +647,14 @@ request fails. The loop never retries or rolls back tools.
 
 **Real runs may send file contents and command output to the provider**
 on every subsequent request. Offer only necessary tools and treat their
-outputs as untrusted data. The request limit does not bound the number of
-calls per batch or the size of the history. Approval does not sandbox a
-process or prevent it from accessing files outside the workspace.
+outputs as untrusted data. Set `max_tool_calls` and `max_context_bytes` on
+`Agent` or `AgentSession` to adjust the [budgets](#agent-budgets-and-usage),
+and pass `on_event` to observe live request and tool lifecycle events
+(`RequestStartedEvent`, `RequestFinishedEvent`, `ToolStartedEvent`,
+`ToolFinishedEvent`), or `on_text_delta` to stream assistant text deltas from
+providers that support streaming (such as `OpenAIProvider`). Observer exceptions
+are isolated so progress reporting cannot abort an active turn. Approval does
+not sandbox a process or prevent it from accessing files outside the workspace.
 
 ## Development
 

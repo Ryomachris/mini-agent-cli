@@ -1,10 +1,14 @@
 """Synchronous workspace-scoped file and command execution tools."""
 
 import math
-import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import search
+from .command_capture import run_bounded
+from .read_page import DEFAULT_READ_LIMIT, MAX_READ_LIMIT, read_page
+from .search import DiscoveryResult, GrepResult
 
 
 @dataclass(frozen=True)
@@ -13,6 +17,9 @@ class ReadResult:
     path: str
     content: str | None = None
     error: str | None = None
+    truncated: bool = False
+    next_offset: int | None = None
+    next_column: int | None = None
 
 
 @dataclass(frozen=True)
@@ -40,14 +47,8 @@ class ExecuteResult:
     exit_code: int | None = None
     timed_out: bool = False
     error: str | None = None
-
-
-def _coerce_output(value: str | bytes | None) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
 
 
 def validate_path_text(raw: str) -> None:
@@ -78,6 +79,15 @@ class WorkspaceTools:
     @property
     def workspace_root(self) -> Path:
         return self._workspace_root
+
+    def list_dir(self, path: str) -> DiscoveryResult:
+        return search.list_dir(self._workspace_root, path)
+
+    def glob(self, pattern: str) -> DiscoveryResult:
+        return search.glob(self._workspace_root, pattern)
+
+    def grep(self, query: str, pattern: str = "**/*") -> GrepResult:
+        return search.grep(self._workspace_root, query, pattern)
 
     def resolve_path(self, path: str) -> Path:
         """Check workspace boundaries without opening the target."""
@@ -115,8 +125,30 @@ class WorkspaceTools:
 
         return candidate, resolved
 
-    def read(self, path: Path | str) -> ReadResult:
+    def read(
+        self,
+        path: Path | str,
+        offset: int = 0,
+        limit: int = DEFAULT_READ_LIMIT,
+        *,
+        column: int = 0,
+    ) -> ReadResult:
         raw_path = str(path)
+        if type(offset) is not int or offset < 0:
+            return ReadResult(
+                ok=False, path=raw_path, error="offset must be a non-negative integer."
+            )
+        if type(limit) is not int or not 1 <= limit <= MAX_READ_LIMIT:
+            return ReadResult(
+                ok=False,
+                path=raw_path,
+                error=f"limit must be an integer from 1 to {MAX_READ_LIMIT}.",
+            )
+        if type(column) is not int or column < 0:
+            return ReadResult(
+                ok=False, path=raw_path, error="column must be a non-negative integer."
+            )
+
         target = self._resolve_path(path)
         if isinstance(target, str):
             return ReadResult(ok=False, path=raw_path, error=target)
@@ -130,7 +162,9 @@ class WorkspaceTools:
                     ok=False, path=raw_path, error="Cannot read a directory."
                 )
             with resolved.open("r", encoding="utf-8", newline="") as handle:
-                content = handle.read()
+                content, next_offset, next_column = read_page(
+                    handle, offset, limit, column
+                )
         except FileNotFoundError:
             return ReadResult(ok=False, path=raw_path, error="File not found.")
         except IsADirectoryError:
@@ -148,7 +182,14 @@ class WorkspaceTools:
                 error=f"Could not read file: {exc.strerror or exc}",
             )
 
-        return ReadResult(ok=True, path=raw_path, content=content)
+        return ReadResult(
+            ok=True,
+            path=raw_path,
+            content=content,
+            truncated=next_offset is not None,
+            next_offset=next_offset,
+            next_column=next_column,
+        )
 
     def write(
         self, path: Path | str, content: str, overwrite: bool = False
@@ -309,28 +350,7 @@ class WorkspaceTools:
             )
 
         try:
-            completed = subprocess.run(
-                list(args),
-                cwd=self._workspace_root,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                shell=False,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            return ExecuteResult(
-                ok=False,
-                argv=args,
-                stdout=_coerce_output(exc.stdout),
-                stderr=_coerce_output(exc.stderr),
-                exit_code=None,
-                timed_out=True,
-                error=f"Command timed out after {timeout} seconds.",
-            )
+            completed = run_bounded(args, self._workspace_root, timeout)
         except FileNotFoundError:
             return ExecuteResult(
                 ok=False,
@@ -350,10 +370,15 @@ class WorkspaceTools:
                 error=f"Command execution failed: {exc.strerror or exc}",
             )
 
+        timed_out = completed.exit_code is None
         return ExecuteResult(
-            ok=True,
+            ok=not timed_out,
             argv=args,
             stdout=completed.stdout,
             stderr=completed.stderr,
-            exit_code=completed.returncode,
+            exit_code=completed.exit_code,
+            timed_out=timed_out,
+            error=f"Command timed out after {timeout} seconds." if timed_out else None,
+            stdout_truncated=completed.stdout_truncated,
+            stderr_truncated=completed.stderr_truncated,
         )
