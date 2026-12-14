@@ -4,8 +4,16 @@ from unittest.mock import Mock
 
 import pytest
 
+from mini_agent_cli.checkpoints import WorkspaceCheckpointStore
 from mini_agent_cli.llm import ToolCall
-from mini_agent_cli.permissions import PermissionDecision, PermissionRequest
+from mini_agent_cli.permissions import (
+    ApprovalDecision,
+    DefaultPermissionPolicy,
+    ExecutionMode,
+    PermissionDecision,
+    PermissionRequest,
+    SessionApprovalStore,
+)
 from mini_agent_cli.tool_executor import ExecutionStatus, ToolExecutor
 from mini_agent_cli.tool_registry import ToolRegistry
 from mini_agent_cli.tools import (
@@ -19,7 +27,9 @@ from mini_agent_cli.tools import (
 
 @pytest.fixture
 def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
-    monkeypatch.setattr("subprocess.run", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(
+        "mini_agent_cli.tools.run_bounded", Mock(side_effect=AssertionError)
+    )
     return Mock(
         wraps=ToolRegistry(WorkspaceTools(tmp_path)), workspace_root=tmp_path.resolve()
     )
@@ -117,6 +127,16 @@ def test_no_explicit_approval(registry: Mock, call: ToolCall, answer: object) ->
         ToolCall("id", "", {}),
         ToolCall("id", "read", {}),
         ToolCall("id", "read", {"path": 1}),
+        *[
+            ToolCall("id", "read", {"path": "file", key: value})
+            for key, value in (
+                ("offset", -1),
+                ("column", True),
+                ("limit", 0),
+                ("limit", 1001),
+                ("limit", 2.5),
+            )
+        ],
         ToolCall("id", "read", {"path": " "}),
         ToolCall("id", "write", {"path": "a\x00", "content": "b"}),
         ToolCall("id", "write", {"path": "a", "content": "b", "overwrite": 1}),
@@ -295,3 +315,265 @@ def test_retarget_during_review(registry: Mock, tmp_path: Path) -> None:
     assert outcome.status is ExecutionStatus.DENIED
     assert link.resolve() == tmp_path.resolve() / "second"
     registry.invoke.assert_not_called()
+
+
+def test_session_approval_write_and_sensitive_isolation(
+    registry: Mock, tmp_path: Path
+) -> None:
+    store = SessionApprovalStore()
+    policy = DefaultPermissionPolicy(session_approvals=store)
+    handler = Mock(
+        side_effect=[
+            ApprovalDecision.ALLOW_SESSION,
+            ApprovalDecision.DENY,
+            ApprovalDecision.ALLOW_ONCE,
+        ]
+    )
+    executor = ToolExecutor(registry, policy=policy, approval_handler=handler)
+
+    first = executor.execute(
+        ToolCall("w1", "write", {"path": "first.txt", "content": "one"})
+    )
+    assert first.status is ExecutionStatus.EXECUTED
+    assert first.decision is PermissionDecision.ASK
+    assert not first.approved_by_session
+
+    second = executor.execute(
+        ToolCall("w2", "write", {"path": "second.txt", "content": "two"})
+    )
+    assert second.status is ExecutionStatus.EXECUTED
+    assert second.decision is PermissionDecision.ALLOW
+    assert second.approved_by_session
+    assert handler.call_count == 1
+
+    # Sensitive files never inherit the write session approval.
+    env_write = executor.execute(
+        ToolCall("w3", "write", {"path": ".env", "content": "SECRET=1"})
+    )
+    assert env_write.status is ExecutionStatus.DENIED
+    assert env_write.decision is PermissionDecision.ASK
+    assert not env_write.approved_by_session
+    assert handler.call_count == 2
+
+    # Edit requires its own approval rule.
+    edit_call = executor.execute(
+        ToolCall(
+            "e1", "edit", {"path": "first.txt", "old_text": "one", "new_text": "1"}
+        )
+    )
+    assert edit_call.status is ExecutionStatus.EXECUTED
+    assert edit_call.decision is PermissionDecision.ASK
+    assert not edit_call.approved_by_session
+    assert handler.call_count == 3
+
+
+def test_session_approval_execute_exact_argv_match(
+    registry: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "mini_agent_cli.tools.run_bounded",
+        Mock(return_value=ExecuteResult(True, ("prog", "-q"), exit_code=0)),
+    )
+    registry.invoke.return_value = ExecuteResult(True, ("prog", "-q"), exit_code=0)
+    store = SessionApprovalStore()
+    policy = DefaultPermissionPolicy(session_approvals=store)
+    handler = Mock(side_effect=[ApprovalDecision.ALLOW_SESSION, ApprovalDecision.DENY])
+    executor = ToolExecutor(registry, policy=policy, approval_handler=handler)
+
+    first = executor.execute(
+        ToolCall("x1", "execute", {"argv": ["prog", "-q"], "timeout": 5})
+    )
+    assert first.status is ExecutionStatus.EXECUTED
+    assert not first.approved_by_session
+
+    second = executor.execute(
+        ToolCall("x2", "execute", {"argv": ["prog", "-q"], "timeout": 15})
+    )
+    assert second.status is ExecutionStatus.EXECUTED
+    assert second.decision is PermissionDecision.ALLOW
+    assert second.approved_by_session
+    assert handler.call_count == 1
+
+    different_argv = executor.execute(
+        ToolCall("x3", "execute", {"argv": ["prog", "-v"]})
+    )
+    assert different_argv.status is ExecutionStatus.DENIED
+    assert handler.call_count == 2
+
+
+def test_toctou_failure_does_not_record_session_approval(
+    registry: Mock, tmp_path: Path
+) -> None:
+    store = SessionApprovalStore()
+    policy = DefaultPermissionPolicy(session_approvals=store)
+    registry.resolve_path.side_effect = [tmp_path / "first", tmp_path / "second"]
+    handler = Mock(return_value=ApprovalDecision.ALLOW_SESSION)
+    executor = ToolExecutor(registry, policy=policy, approval_handler=handler)
+
+    outcome = executor.execute(
+        ToolCall("w1", "write", {"path": "notes.txt", "content": "hello"})
+    )
+    assert outcome.status is ExecutionStatus.DENIED
+    assert len(store) == 0
+    registry.invoke.assert_not_called()
+
+
+def test_mutated_review_with_allow_session_is_denied_and_not_recorded(
+    registry: Mock,
+) -> None:
+    store = SessionApprovalStore()
+    policy = DefaultPermissionPolicy(session_approvals=store)
+
+    def tamper(request: PermissionRequest) -> ApprovalDecision:
+        request.call.arguments["path"] = "tampered.txt"
+        return ApprovalDecision.ALLOW_SESSION
+
+    outcome = ToolExecutor(registry, policy=policy, approval_handler=tamper).execute(
+        ToolCall("w1", "write", {"path": "notes.txt", "content": "hello"})
+    )
+    assert outcome.status is ExecutionStatus.DENIED
+    assert len(store) == 0
+    registry.invoke.assert_not_called()
+
+
+def test_read_only_mode_denies_mutating_tools_and_allows_reads(
+    registry: Mock, tmp_path: Path
+) -> None:
+    (tmp_path / "readme.txt").write_text("hi", encoding="utf-8")
+    policy = DefaultPermissionPolicy(mode=ExecutionMode.READ_ONLY)
+    handler = Mock(return_value=ApprovalDecision.ALLOW_ONCE)
+    executor = ToolExecutor(registry, policy=policy, approval_handler=handler)
+
+    for call in ASK_CALLS:
+        outcome = executor.execute(call)
+        assert outcome.status is ExecutionStatus.DENIED
+        assert outcome.decision is PermissionDecision.DENY
+        assert outcome.error == "Denied by policy: read-only mode is active."
+        assert not outcome.approved_by_session
+
+    handler.assert_not_called()
+    read_outcome = executor.execute(ToolCall("r1", "read", {"path": "readme.txt"}))
+    assert read_outcome.status is ExecutionStatus.EXECUTED
+    assert not read_outcome.approved_by_session
+
+
+def test_custom_policy_uses_decide_not_evaluate(registry: Mock) -> None:
+    policy = Mock()
+    policy.decide.return_value = PermissionDecision.ALLOW
+    registry.invoke.return_value = ReadResult(True, "file", "data")
+    outcome = ToolExecutor(registry, policy=policy).execute(
+        ToolCall("r1", "read", {"path": "file"})
+    )
+    assert outcome.status is ExecutionStatus.EXECUTED
+    assert not outcome.approved_by_session
+    policy.decide.assert_called_once()
+    policy.evaluate.assert_not_called()
+
+
+def test_executor_records_successful_mutations_and_commands_only(
+    registry: Mock, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = WorkspaceCheckpointStore(tmp_path)
+    store.begin_turn()
+    executor = ToolExecutor(
+        registry, approval_handler=lambda _: True, checkpoints=store
+    )
+
+    # Denied write must not be recorded.
+    denied_executor = ToolExecutor(
+        registry, approval_handler=lambda _: False, checkpoints=store
+    )
+    denied = denied_executor.execute(
+        ToolCall("w-deny", "write", {"path": "denied.txt", "content": "no"})
+    )
+    assert denied.status is ExecutionStatus.DENIED
+
+    # Successful write and edit are recorded.
+    assert (
+        executor.execute(
+            ToolCall("w-ok", "write", {"path": "notes.txt", "content": "hello"})
+        ).status
+        is ExecutionStatus.EXECUTED
+    )
+    # Failed write (overwrite=False on existing file) must not overwrite or pollute.
+    failed_write = executor.execute(
+        ToolCall("w-fail", "write", {"path": "notes.txt", "content": "overwrite"})
+    )
+    assert failed_write.status is ExecutionStatus.FAILED
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "hello"
+
+    # Failed edit (old_text missing) must not be recorded.
+    failed_edit = executor.execute(
+        ToolCall(
+            "e-fail",
+            "edit",
+            {"path": "notes.txt", "old_text": "missing", "new_text": "x"},
+        )
+    )
+    assert failed_edit.status is ExecutionStatus.FAILED
+
+    # Successful edit updates snapshot.
+    assert (
+        executor.execute(
+            ToolCall(
+                "e-ok",
+                "edit",
+                {"path": "notes.txt", "old_text": "hello", "new_text": "world"},
+            )
+        ).status
+        is ExecutionStatus.EXECUTED
+    )
+
+    # Successful and timed-out execute are recorded; failed spawn is not.
+    registry.invoke = Mock(
+        side_effect=[
+            ExecuteResult(True, ("prog", "ok"), exit_code=0),
+            ExecuteResult(False, ("prog", "timed"), timed_out=True),
+            ExecuteResult(
+                False, ("prog", "missing"), timed_out=False, error="not found"
+            ),
+        ]
+    )
+    assert (
+        executor.execute(ToolCall("x-ok", "execute", {"argv": ["prog", "ok"]})).status
+        is ExecutionStatus.EXECUTED
+    )
+    assert (
+        executor.execute(
+            ToolCall("x-timeout", "execute", {"argv": ["prog", "timed"]})
+        ).status
+        is ExecutionStatus.FAILED
+    )
+    assert (
+        executor.execute(
+            ToolCall("x-fail", "execute", {"argv": ["prog", "missing"]})
+        ).status
+        is ExecutionStatus.FAILED
+    )
+
+    checkpoint = store.finish_turn(committed=True)
+    assert checkpoint is not None
+    assert [f.relative_path for f in checkpoint.files] == ["notes.txt"]
+    assert checkpoint.files[0].existed_before is False
+    assert checkpoint.executed_commands == (("prog", "ok"), ("prog", "timed"))
+
+    undo = store.undo_last_turn()
+    assert undo.ok
+    assert undo.deleted == ("notes.txt",)
+    assert not (tmp_path / "notes.txt").exists()
+
+
+def test_executor_checkpoint_errors_do_not_break_tool_execution(
+    registry: Mock, tmp_path: Path
+) -> None:
+    checkpoints = Mock(spec=WorkspaceCheckpointStore)
+    checkpoints.capture_before_mutation.side_effect = RuntimeError("boom")
+    executor = ToolExecutor(
+        registry, approval_handler=lambda _: True, checkpoints=checkpoints
+    )
+    outcome = executor.execute(
+        ToolCall("w1", "write", {"path": "ok.txt", "content": "hi"})
+    )
+    assert outcome.status is ExecutionStatus.EXECUTED
+    assert (tmp_path / "ok.txt").read_text(encoding="utf-8") == "hi"
+    checkpoints.record_after_mutation.assert_not_called()

@@ -5,6 +5,7 @@ from unittest.mock import Mock, call, create_autospec
 
 import pytest
 
+from mini_agent_cli.search import DiscoveryResult
 from mini_agent_cli.tool_registry import ToolRegistry, ToolResult
 from mini_agent_cli.tools import (
     EditResult,
@@ -32,7 +33,7 @@ def test_discovery_is_offline_and_returns_independent_definitions(
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", unexpected_io)
         patch.setattr(Path, "stat", unexpected_io)
-        patch.setattr("subprocess.run", unexpected_io)
+        patch.setattr("mini_agent_cli.tools.run_bounded", unexpected_io)
         definitions = registry.list_tools()
 
     assert tools.mock_calls == []
@@ -41,6 +42,9 @@ def test_discovery_is_offline_and_returns_independent_definitions(
         "write",
         "edit",
         "execute",
+        "list_dir",
+        "glob",
+        "grep",
     ]
     assert all(item["description"].strip() for item in definitions)
     assert json.loads(json.dumps(definitions, allow_nan=False)) == definitions
@@ -57,7 +61,7 @@ def test_parameter_schemas(tools: Mock) -> None:
         assert schema["additionalProperties"] is False
 
     assert schemas["read"]["required"] == ["path"]
-    assert schemas["read"]["properties"] == {"path": {"type": "string"}}
+    assert set(schemas["read"]["properties"]) == {"path", "offset", "column", "limit"}
     assert schemas["write"]["required"] == ["path", "content"]
     assert schemas["write"]["properties"] == {
         "path": {"type": "string"},
@@ -82,6 +86,11 @@ def test_parameter_schemas(tools: Mock) -> None:
     assert properties["timeout"]["type"] == "number"
     assert properties["timeout"]["exclusiveMinimum"] == 0
     assert properties["timeout"]["default"] == 30
+    assert schemas["list_dir"]["required"] == ["path"]
+    assert schemas["list_dir"]["properties"] == {"path": {"type": "string"}}
+    assert schemas["grep"]["required"] == ["query"]
+    assert schemas["glob"]["required"] == ["pattern"]
+    assert schemas["glob"]["properties"] == {"pattern": {"type": "string"}}
 
 
 @pytest.mark.parametrize(
@@ -92,6 +101,12 @@ def test_parameter_schemas(tools: Mock) -> None:
             {"path": "a"},
             call.read("a"),
             ReadResult(False, "a", error="Missing"),
+        ),
+        (
+            "read",
+            {"path": "a", "offset": 2, "column": 1, "limit": 3},
+            call.read("a", offset=2, column=1, limit=3),
+            ReadResult(True, "a", "hello"),
         ),
         (
             "write",
@@ -122,6 +137,18 @@ def test_parameter_schemas(tools: Mock) -> None:
             {"argv": ["prog"], "timeout": 0.5},
             call.execute(["prog"], timeout=0.5),
             ExecuteResult(False, ("prog",), timed_out=True),
+        ),
+        (
+            "list_dir",
+            {"path": "."},
+            call.list_dir("."),
+            DiscoveryResult(True, ("docs/", "notes.txt"), False, None),
+        ),
+        (
+            "glob",
+            {"pattern": "**/*.txt"},
+            call.glob("**/*.txt"),
+            DiscoveryResult(True, ("docs/notes.txt",), False, None),
         ),
     ],
 )
@@ -159,6 +186,13 @@ def test_dispatch_once_and_preserve_result(
         ("edit", {"path": "a", "old_text": "b", "new_text": None}, "new_text"),
         ("execute", {}, "argv"),
         ("execute", {"argv": ["prog"], "shell": True}, "shell"),
+        ("list_dir", {}, "path"),
+        ("list_dir", {"path": 1}, "path"),
+        ("glob", {}, "pattern"),
+        ("grep", {}, "query"),
+        ("grep", {"query": 1}, "query"),
+        ("grep", {"query": "x", "pattern": None}, "pattern"),
+        ("glob", {"pattern": ["*"]}, "pattern"),
     ],
 )
 def test_invalid_calls_never_dispatch(
@@ -175,6 +209,9 @@ def test_preflight_without_dispatch(tools: Mock) -> None:
     registry.validate("write", {"path": "file", "content": ""})
     registry.validate("edit", {"path": "file", "old_text": "a", "new_text": ""})
     registry.validate("execute", {"argv": ["prog", ""], "timeout": 1})
+    registry.validate("list_dir", {"path": "."})
+    registry.validate("glob", {"pattern": "**/*.txt"})
+    registry.validate("grep", {"query": "def main"})
     assert tools.mock_calls == []
 
 
@@ -184,8 +221,18 @@ def test_preflight_preserves_trusted_failures(tmp_path: Path) -> None:
         registry.validate("read", {"path": " "})
     with pytest.raises(ValueError):
         registry.validate("execute", {"argv": ["bad\x00"]})
+    with pytest.raises(ValueError):
+        registry.validate("list_dir", {"path": " "})
+    with pytest.raises(ValueError):
+        registry.validate("glob", {"pattern": "../*.txt"})
+    with pytest.raises(ValueError):
+        registry.validate("grep", {"query": "a\nb"})
+    with pytest.raises(ValueError):
+        registry.validate("grep", {"query": "a", "pattern": "../*"})
     assert not registry.invoke("read", {"path": " "}).ok
     assert not registry.invoke("execute", {"argv": ["bad\x00"]}).ok
+    assert not registry.invoke("list_dir", {"path": " "}).ok
+    assert not registry.invoke("glob", {"pattern": "../*.txt"}).ok
 
 
 @pytest.mark.parametrize("overwrite", [0, 1, "false", None])
@@ -255,3 +302,17 @@ def test_launch_failure(tmp_path: Path) -> None:
     assert not result.ok and result.error
     assert result.exit_code is None
     assert not result.timed_out
+
+
+def test_list_tools_read_only_filter(tools: Mock) -> None:
+    registry = ToolRegistry(tools)
+    read_only = registry.list_tools(read_only=True)
+    assert [item["name"] for item in read_only] == [
+        "read",
+        "list_dir",
+        "glob",
+        "grep",
+    ]
+    assert tools.mock_calls == []
+    read_only[0]["parameters"]["properties"].clear()
+    assert "path" in registry.list_tools(read_only=True)[0]["parameters"]["properties"]

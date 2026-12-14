@@ -3,7 +3,13 @@ from collections.abc import Sequence
 import pytest
 
 from mini_agent_cli.conversation import Conversation
-from mini_agent_cli.llm import LLMError, LLMResponse, LLMTimeoutError, Message
+from mini_agent_cli.llm import (
+    LLMError,
+    LLMResponse,
+    LLMTimeoutError,
+    Message,
+    TextDeltaHandler,
+)
 from mini_agent_cli.tool_types import ToolDefinition
 
 
@@ -83,3 +89,52 @@ def test_reject_blank_messages(blank: str) -> None:
         chat.send(blank)
     assert chat.messages == ()
     assert provider.calls == []
+
+
+class StreamingFakeProvider:
+    def __init__(
+        self, chunks: tuple[str, ...], error: BaseException | None = None
+    ) -> None:
+        self._chunks = chunks
+        self._error = error
+
+    def generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        tools: Sequence[ToolDefinition] | None = None,
+        on_text_delta: TextDeltaHandler | None = None,
+    ) -> LLMResponse:
+        assert tools is None and messages
+        for chunk in self._chunks:
+            if on_text_delta is not None:
+                on_text_delta(chunk)
+        if self._error is not None:
+            raise self._error
+        return LLMResponse("".join(self._chunks))
+
+
+def test_send_streaming_and_non_streaming_fallback() -> None:
+    deltas: list[str] = []
+    chat = Conversation(StreamingFakeProvider(("Hello ", "world")))
+    response = chat.send("hi", on_text_delta=deltas.append)
+    assert response == LLMResponse("Hello world")
+    assert deltas == ["Hello ", "world"]
+    assert chat.messages == (
+        Message("user", "hi"),
+        Message("assistant", "Hello world"),
+    )
+
+    failing = Conversation(StreamingFakeProvider(("part",), LLMTimeoutError("late")))
+    failed_deltas: list[str] = []
+    with pytest.raises(LLMTimeoutError):
+        failing.send("hi", on_text_delta=failed_deltas.append)
+    assert failed_deltas == ["part"]
+    assert failing.messages == ()
+
+    non_streaming = Conversation(FakeProvider(LLMResponse("Fallback")))
+    fallback_deltas: list[str] = []
+    assert non_streaming.send(
+        "hi", on_text_delta=fallback_deltas.append
+    ) == LLMResponse("Fallback")
+    assert fallback_deltas == []

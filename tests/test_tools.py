@@ -122,6 +122,67 @@ def test_read_errors_for_missing_directory_and_non_utf8(
     assert binary.error is not None and "UTF-8" in binary.error
 
 
+def test_read_paginates_mixed_line_endings(
+    tools: WorkspaceTools, workspace: Path
+) -> None:
+    (workspace / "lines").write_bytes(b"zero\r\none\rtwo\nthree")
+    first = tools.read("lines", offset=1, limit=2)
+    assert first.content == "one\rtwo\n"
+    assert first.truncated
+    assert (first.next_offset, first.next_column) == (3, 0)
+    assert tools.read("lines", offset=3, limit=1) == ReadResult(
+        ok=True, path="lines", content="three"
+    )
+    assert tools.read("lines", offset=4).content == ""
+
+
+def test_read_defaults_to_200_lines(tools: WorkspaceTools, workspace: Path) -> None:
+    (workspace / "lines").write_bytes(b"x\n" * 201)
+    page = tools.read("lines")
+    assert page.content == "x\n" * 200
+    assert page.truncated and (page.next_offset, page.next_column) == (200, 0)
+
+
+def test_read_continues_a_long_utf8_line(
+    tools: WorkspaceTools, workspace: Path
+) -> None:
+    original = "é" + "界" * 20_000 + "\r\nlast"
+    (workspace / "long").write_bytes(original.encode("utf-8"))
+    first = tools.read("long")
+    assert first.content is not None
+    assert first.truncated and first.next_offset == 0
+    assert first.next_column == len(first.content)
+    assert len(first.content.encode("utf-8")) <= 32 * 1024
+    second = tools.read("long", offset=first.next_offset, column=first.next_column)
+    assert second.content is not None
+    assert len(second.content.encode("utf-8")) <= 32 * 1024
+    assert first.content + second.content == original
+    assert not second.truncated
+
+
+def test_read_keeps_crlf_together_at_page_boundary(
+    tools: WorkspaceTools, workspace: Path
+) -> None:
+    prefix = "x" * (32 * 1024 - 1)
+    (workspace / "lines").write_bytes((prefix + "\r\nnext").encode("utf-8"))
+    first = tools.read("lines")
+    assert first.content == prefix
+    assert (first.next_offset, first.next_column) == (0, len(prefix))
+    assert tools.read("lines", column=len(prefix)).content == "\r\nnext"
+
+
+@pytest.mark.parametrize(
+    ("offset", "limit", "column"),
+    [(-1, 1, 0), (0, 0, 0), (0, 1001, 0), (0, 1, -1), (True, 1, 0)],
+)
+def test_read_rejects_invalid_pagination(
+    tools: WorkspaceTools, offset: int, limit: int, column: int
+) -> None:
+    result = tools.read("file", offset, limit, column=column)
+    assert not result.ok
+    assert result.error and "integer" in result.error
+
+
 def test_write_creates_in_existing_subdir_and_preserves_line_endings(
     tools: WorkspaceTools, workspace: Path
 ) -> None:
@@ -384,6 +445,53 @@ def test_execute_nonzero_exit_code(tools: WorkspaceTools) -> None:
     )
     assert "before" in res.stdout
     assert "bad" in res.stderr
+
+
+def test_execute_limits_both_streams(tools: WorkspaceTools) -> None:
+    result = tools.execute(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(b'o' * 1000000); "
+            "sys.stderr.buffer.write(b'e' * 1000000); sys.exit(7)",
+        ]
+    )
+    assert result.ok and result.exit_code == 7
+    assert result.stdout == "o" * (32 * 1024)
+    assert result.stderr == "e" * (32 * 1024)
+    assert result.stdout_truncated and result.stderr_truncated
+
+
+def test_execute_preserves_bounded_partial_output_on_timeout(
+    tools: WorkspaceTools,
+) -> None:
+    result = tools.execute(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time; sys.stdout.buffer.write(b'o' * 100000); "
+            "sys.stdout.flush(); print('err', file=sys.stderr, flush=True); time.sleep(10)",
+        ],
+        timeout=1,
+    )
+    assert not result.ok and result.timed_out and result.exit_code is None
+    assert result.stdout == "o" * (32 * 1024) and result.stdout_truncated
+    assert result.stderr == "err\n" and not result.stderr_truncated
+
+
+def test_execute_replacement_characters_respect_byte_limit(
+    tools: WorkspaceTools,
+) -> None:
+    result = tools.execute(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(bytes([255]) * 20000)",
+        ]
+    )
+    assert result.ok and result.stdout_truncated
+    assert result.stdout == "\ufffd" * ((32 * 1024) // 3)
+    assert not result.stderr_truncated
 
 
 def test_execute_timeout(tools: WorkspaceTools) -> None:

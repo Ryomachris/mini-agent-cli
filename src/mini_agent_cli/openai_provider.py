@@ -6,7 +6,7 @@ from copy import deepcopy
 from typing import Never, cast
 
 import openai
-from openai.types.responses import FunctionToolParam, Response
+from openai.types.responses import FunctionToolParam, Response, ResponseStreamEvent
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from .config import Config
@@ -18,6 +18,8 @@ from .llm import (
     LLMResponse,
     LLMTimeoutError,
     Message,
+    TextDeltaHandler,
+    TokenUsage,
     ToolCall,
 )
 from .tool_types import ToolDefinition
@@ -97,6 +99,78 @@ def _append_step(request_input: list[ResponseInputItemParam], step: AgentStep) -
         )
 
 
+def _parse_usage(response: Response) -> TokenUsage | None:
+    usage = response.usage
+    input_tokens = getattr(usage, "input_tokens", None)
+    output_tokens = getattr(usage, "output_tokens", None)
+    if (
+        type(input_tokens) is int
+        and type(output_tokens) is int
+        and input_tokens >= 0
+        and output_tokens >= 0
+    ):
+        return TokenUsage(input_tokens, output_tokens)
+    return None
+
+
+def _consume_stream(
+    stream: openai.Stream[ResponseStreamEvent],
+    on_text_delta: TextDeltaHandler,
+) -> Response:
+    completed: Response | None = None
+    with stream:
+        for event in stream:
+            event_type = getattr(event, "type", None)
+            if event_type == "response.output_text.delta":
+                delta = getattr(event, "delta", None)
+                if not isinstance(delta, str):
+                    raise LLMAPIError("The LLM stream was malformed.")
+                if delta:
+                    try:
+                        on_text_delta(delta)
+                    except Exception:
+                        # Stream observers must never abort generation or corrupt state.
+                        pass
+            elif event_type == "response.completed":
+                response = getattr(event, "response", None)
+                if completed is not None or not isinstance(response, Response):
+                    raise LLMAPIError("The LLM stream was malformed.")
+                completed = response
+            elif event_type in ("response.failed", "response.incomplete", "error"):
+                raise LLMAPIError("The LLM response did not complete.")
+    if completed is None:
+        raise LLMAPIError("The LLM response did not complete.")
+    return completed
+
+
+def _parse_response(response: Response, advertised_names: set[str]) -> LLMResponse:
+    # The SDK can return partially populated models even after HTTP 200.
+    # Its output_text accessor traverses message content and joins text blocks.
+    try:
+        if response.status != "completed":
+            raise LLMAPIError("The LLM response did not complete.")
+        text = response.output_text
+        calls = _parse_tool_calls(response, advertised_names)
+    except (AttributeError, TypeError):
+        raise LLMAPIError("The LLM response was malformed.") from None
+    if not text.strip() and not calls:
+        raise LLMAPIError("The LLM response did not contain usable text.")
+    items = (
+        tuple(
+            item.model_dump(mode="json", by_alias=True, exclude_unset=True)
+            for item in response.output
+        )
+        if calls
+        else ()
+    )
+    return LLMResponse(
+        text=text,
+        tool_calls=calls,
+        provider_items=items,
+        usage=_parse_usage(response),
+    )
+
+
 class OpenAIProvider:
     def __init__(self, config: Config, *, client: openai.OpenAI | None = None) -> None:
         self._model = config.model
@@ -116,6 +190,7 @@ class OpenAIProvider:
         *,
         tools: Sequence[ToolDefinition] | None = None,
         steps: Sequence[AgentStep] = (),
+        on_text_delta: TextDeltaHandler | None = None,
     ) -> LLMResponse:
         if (
             not messages
@@ -138,13 +213,26 @@ class OpenAIProvider:
         functions = [_to_function_tool(tool) for tool in tools or ()]
         advertised_names = {function["name"] for function in functions}
         try:
-            response = self._client.responses.create(
-                model=self._model,
-                input=request_input,
-                tools=functions or openai.omit,
-                stream=False,
-                store=False,
-            )
+            if on_text_delta is None:
+                response = self._client.responses.create(
+                    model=self._model,
+                    input=request_input,
+                    tools=functions or openai.omit,
+                    stream=False,
+                    store=False,
+                )
+            else:
+                stream = self._client.responses.create(
+                    model=self._model,
+                    input=request_input,
+                    tools=functions or openai.omit,
+                    stream=True,
+                    store=False,
+                )
+                try:
+                    response = _consume_stream(stream, on_text_delta)
+                except (ValueError, TypeError, AttributeError):
+                    raise LLMAPIError("The LLM stream was malformed.") from None
         except openai.AuthenticationError:
             raise LLMAuthenticationError(
                 "Authentication failed. Check OPENAI_API_KEY."
@@ -164,23 +252,4 @@ class OpenAIProvider:
         except openai.APIError:
             raise LLMAPIError("The LLM request failed.") from None
 
-        # The SDK can return partially populated models even after HTTP 200.
-        # Its output_text accessor traverses message content and joins text blocks.
-        try:
-            if response.status != "completed":
-                raise LLMAPIError("The LLM response did not complete.")
-            text = response.output_text
-        except (AttributeError, TypeError):
-            raise LLMAPIError("The LLM response was malformed.") from None
-        calls = _parse_tool_calls(response, advertised_names)
-        if not text.strip() and not calls:
-            raise LLMAPIError("The LLM response did not contain usable text.")
-        items = (
-            tuple(
-                item.model_dump(mode="json", by_alias=True, exclude_unset=True)
-                for item in response.output
-            )
-            if calls
-            else ()
-        )
-        return LLMResponse(text=text, tool_calls=calls, provider_items=items)
+        return _parse_response(response, advertised_names)
